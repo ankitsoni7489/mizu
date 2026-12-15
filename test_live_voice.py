@@ -5,7 +5,7 @@ import json
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
-WS_URL = "ws://127.0.0.1:8000/api/v1/voice/live"
+WS_URL = "ws://mizu-z65c.onrender.com/api/v1/voice/live"
 
 
 async def main():
