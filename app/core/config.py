@@ -51,7 +51,7 @@ class Settings(BaseSettings):
     groq_max_tokens: int = Field(default=1024, ge=1, le=8192)
 
     # Text to speech
-    tts_provider: Literal["edge", "cartesia"] = "edge"
+    tts_provider: Literal["edge", "cartesia"] = "cartesia"
     cartesia_api_key: str | None = None
     cartesia_model: str = "sonic-3.6"
     cartesia_hindi_voice_id: str | None = None
@@ -130,24 +130,25 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def validate_production_configuration(self) -> "Settings":
         errors = []
-        if (
-            self.tts_provider == "cartesia"
-            and self.cartesia_api_key
-            and self.cartesia_api_key.strip()
-        ):
+        has_cartesia_key = bool(self.cartesia_api_key and self.cartesia_api_key.strip())
+        has_english_voice = bool(
+            self.cartesia_english_voice_id and self.cartesia_english_voice_id.strip()
+        )
+        has_hindi_voice = bool(
+            self.cartesia_hindi_voice_id and self.cartesia_hindi_voice_id.strip()
+        )
+
+        if self.tts_provider == "cartesia" and has_cartesia_key:
             if not self.cartesia_model.strip():
                 errors.append("CARTESIA_MODEL must not be empty")
-            if not self.cartesia_english_voice_id or not (
-                self.cartesia_english_voice_id.strip()
-            ):
+            missing_voices = []
+            if not has_english_voice:
+                missing_voices.append("CARTESIA_ENGLISH_VOICE_ID")
+            if not has_hindi_voice:
+                missing_voices.append("CARTESIA_HINDI_VOICE_ID")
+            if missing_voices:
                 errors.append(
-                    "CARTESIA_ENGLISH_VOICE_ID is required when Cartesia is configured"
-                )
-            if not self.cartesia_hindi_voice_id or not (
-                self.cartesia_hindi_voice_id.strip()
-            ):
-                errors.append(
-                    "CARTESIA_HINDI_VOICE_ID is required when Cartesia is configured"
+                    f"{', '.join(missing_voices)} are required for Cartesia"
                 )
 
         if not self.edge_tts_english_voice.strip().startswith("en-"):
@@ -170,17 +171,17 @@ class Settings(BaseSettings):
             errors.append("JWT_SECRET_KEY must be at least 32 characters")
         if not self.groq_api_key or not self.groq_api_key.strip():
             errors.append("GROQ_API_KEY is required")
+
+        cartesia_ready = has_cartesia_key and has_english_voice and has_hindi_voice
         if (
             self.tts_provider == "cartesia"
-            and (
-                not self.cartesia_api_key
-                or not self.cartesia_api_key.strip()
-            )
+            and not has_cartesia_key
             and not self.cartesia_fallback_enabled
         ):
             errors.append(
                 "CARTESIA_API_KEY is required when TTS_PROVIDER=cartesia unless the Edge TTS fallback is explicitly enabled"
             )
+
         if self.database_provider == "supabase":
             if not self.supabase_url or not self.supabase_url.strip():
                 errors.append("SUPABASE_URL is required")

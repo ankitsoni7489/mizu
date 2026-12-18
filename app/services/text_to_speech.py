@@ -179,11 +179,18 @@ def detect_language(text: str) -> str:
     if re.search(r"[\u0900-\u097F]", text):
         return "hi"
 
-    words = set(re.findall(r"[a-zA-Z]+", text.lower()))
-    matches = words.intersection(HINGLISH_INDICATORS)
-    if len(matches) >= 2 or words.intersection(HINGLISH_STRONG_INDICATORS):
+    word_list = re.findall(r"[a-zA-Z]+", text.lower())
+    if not word_list:
+        return "en"
+    hinglish_count = sum(1 for w in word_list if w in HINGLISH_INDICATORS)
+    strong_count = sum(1 for w in word_list if w in HINGLISH_STRONG_INDICATORS)
+    ratio = hinglish_count / len(word_list)
+    if (
+        (strong_count >= 1 and (len(word_list) <= 4 or ratio >= 0.25))
+        or (hinglish_count >= 2 and ratio >= 0.25)
+    ):
         return "hinglish"
-    if len(matches) == 1 and len(words) <= 10:
+    if hinglish_count == 1 and len(word_list) <= 10:
         return "hinglish"
     return "en"
 
@@ -253,7 +260,7 @@ def prepare_speech_text(text: str) -> str:
 def validate_wav(audio_data: bytes) -> bytes:
     if not audio_data or len(audio_data) < 44:
         raise RuntimeError("Generated audio is empty or incomplete.")
-    if audio_data[:4] != b"RIFF" or audio_data != b"WAVE":
+    if audio_data[:4] != b"RIFF" or audio_data[8:12] != b"WAVE":
         raise RuntimeError("Generated audio has an invalid WAV header.")
     return audio_data
 
@@ -351,7 +358,7 @@ async def generate_cartesia_speech(
 
     api_key = (settings.cartesia_api_key or "").strip().strip('"').strip("'")
     if not api_key:
-        raise RuntimeError("Cartesia API key is not configured.")
+        raise RuntimeError("Cartesia API key is not configured; Edge TTS fallback is disabled.")
 
     selected_language = (
         language
@@ -507,6 +514,13 @@ async def close_groq_client() -> None:
     await close_cartesia_client()
 
 
+def _is_cartesia_fallback_enabled() -> bool:
+    env_val = os.getenv("CARTESIA_FALLBACK_ENABLED")
+    if env_val is not None and env_val.strip() != "":
+        return env_val.strip().lower() in {"1", "true", "yes", "on"}
+    return bool(getattr(settings, "cartesia_fallback_enabled", False))
+
+
 async def generate_speech(
     text: str,
     voice: str | None = None,
@@ -529,7 +543,7 @@ async def generate_speech(
     provider = (
         os.getenv("TTS_PROVIDER")
         or getattr(settings, "tts_provider", None)
-        or "edge"
+        or "cartesia"
     ).strip().lower()
 
     if provider == "edge":
@@ -544,10 +558,19 @@ async def generate_speech(
         )
 
     if provider == "cartesia":
+        fallback_enabled = _is_cartesia_fallback_enabled()
         if not (settings.cartesia_api_key or "").strip():
-            raise RuntimeError("Cartesia API key is not configured.")
-        _resolve_cartesia_voice_and_language(selected_language, voice)
+            if not fallback_enabled:
+                raise RuntimeError("Cartesia API key is not configured; Edge TTS fallback is disabled.")
+            edge_voice = _resolve_edge_voice(selected_language)
+            return await generate_edge_speech(
+                text=text,
+                voice=edge_voice,
+                language=selected_language,
+                output_format=output_format,
+            )
         try:
+            _resolve_cartesia_voice_and_language(selected_language, voice)
             return await generate_cartesia_speech(
                 text=text,
                 voice=voice,
@@ -557,7 +580,7 @@ async def generate_speech(
         except asyncio.CancelledError:
             raise
         except Exception as error:
-            if not settings.cartesia_fallback_enabled:
+            if not getattr(settings, "cartesia_fallback_enabled", False):
                 logger.error(
                     "Cartesia primary TTS failed; fallback is disabled. "
                     "model=%s language=%s error_type=%s",

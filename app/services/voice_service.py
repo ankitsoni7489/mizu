@@ -13,7 +13,7 @@ from collections.abc import AsyncIterator, Awaitable
 from pathlib import Path
 from typing import Literal, TypeVar
 
-from app.modules.conversation_modes import detect_conversation_mode
+from app.modules.conversation_modes import ConversationMode, detect_conversation_mode
 from app.repositories.user_repository import user_repository
 from app.services.acoustic_emotion_service import (
     analyze_vocal_delivery,
@@ -54,8 +54,9 @@ _AMBIGUOUS_LANGUAGE_FILLERS = {
 }
 
 PRE_LLM_LOOKUP_TIMEOUT_SECONDS = 0.2
-_MIN_CLAUSE_WORDS = 5
-_MIN_CLAUSE_CHARS = 20
+_MIN_CLAUSE_WORDS = 3
+_MIN_CLAUSE_CHARS = 8
+_EARLY_FLUSH_WORDS = 6
 
 
 async def _measure_voice_stage(
@@ -621,128 +622,54 @@ async def process_voice_turn(
     conversation_history: list[dict[str, str]] | None = None,
     user_id: str | None = None,
 ) -> dict:
-    """
-    Process one voice interaction with Mizu.
-    Incoming speech is transcribed, processed and converted
-    into a WAV response. Raw audio is not persisted here.
-    Stage timings are logged without recording transcripts,
-    response text, credentials or audio content.
-    """
-    total_started = time.perf_counter()
+    """Process one voice turn using the streaming pipeline and return a WAV dict."""
     if not audio_data:
         raise ValueError("Incoming audio is empty.")
-    try:
-        stage_started = time.perf_counter()
-        try:
-            transcript = await _measure_transcription(
-                audio_data,
-                filename,
-                content_type,
-            )
-        finally:
-            logger.info(
-                "Mizu voice stage completed: stage=transcription duration_ms=%.2f",
-                (time.perf_counter() - stage_started) * 1000,
-            )
-        if not transcript or not transcript.strip():
-            raise ValueError("Speech recognition returned an empty transcript.")
-        response_language = resolve_response_language(
-            transcript,
-            conversation_history,
-        )
-        logger.info(
-            "Mizu voice response language selected: language=%s",
-            response_language,
-        )
-        vocal_delivery_cues = await _with_soft_timeout(
-            "acoustic_analysis",
-            get_vocal_delivery_cues(audio_data),
-            None,
-        )
 
-        stage_started = time.perf_counter()
-        try:
-            selected_mode = detect_conversation_mode(transcript)
-        finally:
-            logger.info(
-                "Mizu voice stage completed: stage=mode_detection duration_ms=%.2f",
-                (time.perf_counter() - stage_started) * 1000,
-            )
-        history = list(conversation_history or [])
-        history.append({
-            "role": "user",
-            "content": transcript,
-        })
-        memory_context, identity_context = await asyncio.gather(
-            _with_soft_timeout(
-                "memory_context_lookup",
-                get_voice_memory_context(user_id),
-                "",
-            ),
-            _with_soft_timeout(
-                "identity_context_lookup",
-                get_voice_identity_context(user_id),
-                "",
-            ),
-        )
-        stage_started = time.perf_counter()
-        response_source = "unknown"
-        try:
-            safety_reply = get_safety_response(
-                selected_mode,
-                response_language,
-            )
-            if safety_reply is not None:
-                reply = safety_reply
-                response_source = "safety"
-            else:
-                reply = await generate_reply(
-                    conversation_history=history,
-                    mode=selected_mode,
-                    memory_context=memory_context,
-                    identity_context=identity_context,
-                    vocal_delivery_cues=vocal_delivery_cues,
-                    response_language=response_language,
-                )
-                response_source = "groq"
-        finally:
-            logger.info(
-                "Mizu voice stage completed: stage=response_generation "
-                "source=%s duration_ms=%.2f",
-                response_source,
-                (time.perf_counter() - stage_started) * 1000,
-            )
-        if not reply or not reply.strip():
-            raise RuntimeError("Mizu generated an empty response.")
-        if response_source == "groq":
-            schedule_memory_extraction(
-                user_id=user_id,
-                conversation_history=history,
-                assistant_reply=reply,
-            )
-        stage_started = time.perf_counter()
-        try:
-            audio_output = await generate_response_audio(
-                reply,
-                language=response_language,
-            )
-        finally:
-            logger.info(
-                "Mizu voice stage completed: stage=audio_generation duration_ms=%.2f",
-                (time.perf_counter() - stage_started) * 1000,
-            )
-        return {
-            "transcript": transcript,
-            "reply": reply,
-            "mode": selected_mode.value,
-            "audio": audio_output,
-            "audio_format": "wav",
-        }
-    finally:
-        logger.info(
-            "Mizu voice turn finished: total_duration_ms=%.2f",
-            (time.perf_counter() - total_started) * 1000,
-        )
+    transcript = ""
+    reply = ""
+    mode = ConversationMode.LISTEN.value
+    audio_chunks: list[bytes] = []
+    audio_format = "wav"
+
+    async for event in stream_voice_turn(
+        audio_data=audio_data,
+        filename=filename,
+        content_type=content_type,
+        conversation_history=conversation_history,
+        user_id=user_id,
+        audio_output_format="wav",
+    ):
+        event_type = event.get("type")
+        if event_type == "metadata":
+            transcript = str(event.get("transcript") or "")
+            mode = str(event.get("mode") or "general")
+        elif event_type == "audio":
+            chunk = event.get("audio")
+            if isinstance(chunk, (bytes, bytearray)) and chunk:
+                audio_chunks.append(bytes(chunk))
+        elif event_type == "complete":
+            reply = str(event.get("reply") or "")
+            mode = str(event.get("mode") or mode)
+            audio_format = str(event.get("audio_format") or "wav")
+
+    if not transcript.strip():
+        raise ValueError("Speech recognition returned an empty transcript.")
+    if not reply.strip():
+        raise RuntimeError("Mizu generated an empty response.")
+
+    combined_audio = (
+        combine_wav_audio(audio_chunks)
+        if len(audio_chunks) > 1
+        else (audio_chunks[0] if audio_chunks else b"")
+    )
+    return {
+        "transcript": transcript,
+        "reply": reply,
+        "mode": mode,
+        "audio": combined_audio,
+        "audio_format": audio_format,
+    }
 
 
 def _has_speakable_content(text: str) -> bool:
@@ -775,6 +702,16 @@ def _extract_ready_speech(
         ):
             remaining = buffer[match.end():]
             return ready_text, remaining
+
+    words = buffer.split()
+    if len(words) >= _EARLY_FLUSH_WORDS:
+        ready_text = " ".join(words[:_EARLY_FLUSH_WORDS])
+        match = re.search(
+            r"^(?:\s*\S+){" + str(_EARLY_FLUSH_WORDS) + r"}\s+",
+            buffer,
+        )
+        if match:
+            return ready_text, buffer[match.end():]
 
     if len(buffer) > MAX_TTS_CHUNK_LENGTH:
         split_at = buffer.rfind(
@@ -816,25 +753,41 @@ async def stream_voice_turn(
     tts_worker_tasks: list[asyncio.Task] = []
     try:
         stage_started = time.perf_counter()
-        transcript, memory_context, identity_context = await asyncio.gather(
-            _measure_voice_stage(
-                "transcription",
-                _measure_transcription(
-                    audio_data,
-                    filename,
-                    content_type,
+        transcript, memory_context, identity_context, vocal_delivery_cues = (
+            await asyncio.gather(
+                _measure_voice_stage(
+                    "transcription",
+                    _measure_transcription(
+                        audio_data,
+                        filename,
+                        content_type,
+                    ),
                 ),
-            ),
-            _with_soft_timeout(
-                "memory_context_lookup",
-                get_voice_memory_context(user_id),
-                "",
-            ),
-            _with_soft_timeout(
-                "identity_context_lookup",
-                get_voice_identity_context(user_id),
-                "",
-            ),
+                _measure_voice_stage(
+                    "memory_context_lookup",
+                    _with_soft_timeout(
+                        "memory_context_lookup",
+                        get_voice_memory_context(user_id),
+                        "",
+                    ),
+                ),
+                _measure_voice_stage(
+                    "identity_context_lookup",
+                    _with_soft_timeout(
+                        "identity_context_lookup",
+                        get_voice_identity_context(user_id),
+                        "",
+                    ),
+                ),
+                _measure_voice_stage(
+                    "acoustic_analysis",
+                    _with_soft_timeout(
+                        "acoustic_analysis",
+                        get_vocal_delivery_cues(audio_data),
+                        None,
+                    ),
+                ),
+            )
         )
         pre_llm_ready_ms = (time.perf_counter() - stage_started) * 1000
         logger.info(
@@ -860,6 +813,9 @@ async def stream_voice_turn(
             "transcript": transcript,
             "mode": selected_mode.value,
         }
+        sanitized_cue = sanitize_vocal_cue(vocal_delivery_cues)
+        if sanitized_cue is not None:
+            metadata["vocal_cue"] = sanitized_cue
         yield metadata
         safety_reply = get_safety_response(
             selected_mode,
@@ -1069,7 +1025,7 @@ async def stream_voice_turn(
                     memory_context=memory_context,
                     identity_context=identity_context,
                     page_context=page_context,
-                    vocal_delivery_cues=None,
+                    vocal_delivery_cues=vocal_delivery_cues,
                     response_language=response_language,
                 ):
                     if not token:

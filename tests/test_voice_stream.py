@@ -496,7 +496,7 @@ async def test_stream_voice_turn_preserves_reply_when_tts_fails(
     assert events[-1]["type"] == "complete"
     assert events[-1]["reply"] == "Hello there. How can I help you today?"
     assert events[-1]["audio_available"] is False
-    assert events[-1]["audio_failures"] == 2
+    assert events[-1]["audio_failures"] == 3
 
 
 @pytest.mark.anyio

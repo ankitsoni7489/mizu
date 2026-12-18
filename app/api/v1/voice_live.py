@@ -92,7 +92,7 @@ async def _warm_context_cache(user_id: str) -> None:
 async def live_voice(websocket: WebSocket):
     origin = websocket.headers.get("origin")
     if origin is not None and origin not in settings.cors_origins:
-        logger.warning("Live voice: WebSocket origin rejected.")
+        logger.warning("Live voice: WebSocket origin rejected. origin=%r allowed=%r", origin, settings.cors_origins)
         await websocket.close(code=1008)
         return
 
@@ -444,7 +444,10 @@ async def live_voice(websocket: WebSocket):
                     )
                 else:
                     logger.exception("Live voice turn failed.")
-                    error_detail = "Mizu could not process this voice turn."
+                    error_detail = (
+                        f"Mizu could not process this voice turn: "
+                        f"{type(error).__name__}: {error}"
+                    )
                 try:
                     await websocket.send_json({
                         "type": "error",
@@ -521,9 +524,14 @@ async def live_voice(websocket: WebSocket):
                         "remaining_seconds": 0,
                     })
                     await websocket.close(code=4403)
-                elif quota_timeout:
+                elif quota_timeout or not audio_started:
+                    audio_started = False
+                    audio_chunks.clear()
+                    total_bytes = 0
+                    chunk_count = 0
                     continue
                 else:
+                    audio_started = False
                     await websocket.send_json({
                         "type": "error",
                         "detail": "Audio upload timed out.",
@@ -867,10 +875,15 @@ async def live_voice(websocket: WebSocket):
                     "retrying cleanup once.",
                     exc_info=True,
                 )
-                with contextlib.suppress(Exception):
+                try:
                     await conversation_repository.end_daily_voice_session(
                         user_id=user_id,
                         session_id=usage_session_id,
+                    )
+                except Exception:
+                    logger.exception(
+                        "Live voice usage-session cleanup retry failed; "
+                        "WebSocket teardown continues."
                     )
             except Exception:
                 logger.exception(

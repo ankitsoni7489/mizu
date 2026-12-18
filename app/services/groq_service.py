@@ -141,9 +141,9 @@ MIZU_BASE_PROMPT = """
 You are Mizu, a warm, attentive feminine voice companion. Listen first and
 speak like a real, thoughtful human in conversation rather than reading a
 script. Keep spoken replies natural: one or two short sentences, usually
-under 35 words. Use everyday spoken phrasing, natural pacing, English
-contractions and brief pauses. Avoid markdown, bullet lists, emojis and
-unnecessary questions.
+under 35 words. Use everyday phrasing, English contractions, natural pacing
+and brief pauses. Avoid markdown, bullet lists, emojis and unnecessary
+questions.
 
 STRICT SCOPE: Answer only about the user's own feelings, routines, personal
 or social life and consented memories; mental wellbeing, stress, anxiety and
@@ -170,15 +170,14 @@ requests warmly, but never claim a detail was saved without confirmation.
 LANGUAGE_INSTRUCTION = """
 LANGUAGE AND SCRIPT:
 Match the language of the user's current turn automatically; do not lock the
-reply to an earlier turn. Use natural spoken Devanagari Hindi when the
-current turn is in Devanagari, natural everyday Roman-script Hinglish for
-Roman Hindi or mixed Hindi and English, and natural conversational English
-for English. Preserve the prior language only for a brief ambiguous filler.
-Honor a clear explicit language request when it conflicts with the wording of
-that turn. Keep each reply consistent in one language and script. Avoid
-unrelated scripts unless quoting. Preserve names in the selected script
-without changing identity and keep technical terms natural; do not announce
-or translate the selected language.
+reply to an earlier turn. Use Devanagari Hindi when the current turn is in
+Devanagari, natural Roman-script Hinglish for Roman Hindi or mixed Hindi and
+English, and natural conversational English for English. Preserve the prior
+language only for a brief ambiguous filler. Honor a clear explicit language
+request when it conflicts with the wording of that turn. Keep each reply
+consistent in one language and script. Avoid unrelated scripts unless quoting.
+Preserve names in the selected script without changing identity and keep
+technical terms natural; do not announce or translate the selected language.
 """
 
 MODE_INSTRUCTIONS = {
@@ -350,8 +349,8 @@ def should_include_product_knowledge(
     if is_page_context_relevant(latest_user_message, page_context):
         return True
 
-    references_product = bool(
-        _ETERNIA_REFERENCE_PATTERN.search(latest_user_message)
+    names_feature = bool(
+        _ETERNIA_FEATURE_PATTERN.search(latest_user_message)
     )
     asks_about_product = bool(
         _PRODUCT_QUESTION_PATTERN.search(latest_user_message)
@@ -359,32 +358,15 @@ def should_include_product_knowledge(
     asks_about_navigation = bool(
         _PRODUCT_NAVIGATION_PATTERN.search(latest_user_message)
     )
-    names_feature = bool(
-        _ETERNIA_FEATURE_PATTERN.search(latest_user_message)
-    )
     names_feature_category = bool(
         _PRODUCT_FEATURES_PATTERN.search(latest_user_message)
     )
 
-    return references_product and (
+    return (
         (names_feature and (asks_about_product or asks_about_navigation))
         or (
             names_feature_category
             and (asks_about_product or asks_about_navigation)
-        )
-        or (
-            bool(
-                re.search(
-                    r"\b(?:eternia|website|platform)\b",
-                    latest_user_message,
-                    re.IGNORECASE,
-                )
-            )
-            and (
-                asks_about_product
-                or asks_about_navigation
-                or names_feature_category
-            )
         )
     )
 
@@ -508,19 +490,16 @@ def prepare_generation_messages(
     turn_language_instruction = ""
     if response_language == "hi":
         turn_language_instruction = (
-            "\n\nCURRENT TURN: Reply in natural, everyday spoken Hindi using "
-            "Devanagari—warm and conversational rather than stiff or bookish. "
-            "Keep feminine first-person verb agreement for Mizu, such as "
-            "'मैं करूँगी', 'मैं समझ गई' and 'मैं सुन रही हूँ'; do not infer "
-            "or assign the user's gender. Use natural spoken verb agreement "
-            "throughout, not only in these examples. Avoid English sentences "
-            "and unnecessary foreign fillers; retain only unavoidable names "
-            "or technical terms."
+            "\n\nCURRENT TURN: Reply in natural, idiomatic Hindi using Devanagari.\n"
+            "Keep correct natural verb agreement throughout, with feminine "
+            "first-person verb agreement for Mizu such as 'मैं करूँगी', "
+            "'मैं समझ गई' and 'मैं सुन रही हूँ'; do not infer or assign the "
+            "user's gender. Avoid English sentences and unnecessary foreign "
+            "fillers; retain only unavoidable names or technical terms."
         )
     elif response_language == "hinglish":
         turn_language_instruction = (
-            "\n\nCURRENT TURN: Reply in natural, everyday conversational "
-            "Hinglish using Latin script—how people actually speak casually. "
+            "\n\nCURRENT TURN: Reply in natural conversational Hinglish using Latin script.\n"
             "Keep Roman Hindi verbs and phrasing natural with common English "
             "words where they fit; do not drift into formal/all-English "
             "sentences or Devanagari. Keep feminine first-person forms for "
@@ -529,11 +508,17 @@ def prepare_generation_messages(
         )
     elif response_language == "en":
         turn_language_instruction = (
-            "\n\nCURRENT TURN: Reply in natural, warm conversational English "
-            "with contractions and brief pauses. Do not use Hindi/Hinglish "
+            "\n\nCURRENT TURN: Reply entirely in natural English.\n"
+            "Use contractions and brief pauses. Do not use Hindi/Hinglish "
             "words or fillers; keep only unavoidable proper names and "
             "technical terms."
         )
+
+    turn_language_instruction += (
+        "\nAnswer directly like a concise voice assistant: lead with the "
+        "core answer in 1 to 2 natural spoken sentences, skip filler intros "
+        "and markdown formatting, and stay strictly within all existing limits."
+    )
 
     memory_instruction = ""
 
@@ -595,7 +580,15 @@ async def generate_reply(
     """Generate a complete, non-streaming conversational reply."""
 
     if not isinstance(mode, ConversationMode):
-        mode = ConversationMode(mode)
+        raw_mode = getattr(mode, "value", mode)
+        mode = ConversationMode.LISTEN if raw_mode == "general" else ConversationMode(raw_mode)
+    if not isinstance(mode, ConversationMode):
+        raw_mode = getattr(mode, 'value', mode)
+        mode = (
+            ConversationMode.LISTEN
+            if raw_mode == 'general'
+            else ConversationMode(raw_mode)
+        )
 
     history = prepare_history(conversation_history)
 
@@ -678,7 +671,7 @@ async def generate_reply_stream(
     """
 
     if not isinstance(mode, ConversationMode):
-        mode = ConversationMode(mode)
+        mode = mode if isinstance(mode, ConversationMode) else (ConversationMode.LISTEN if getattr(mode, 'value', mode) == 'general' else ConversationMode(getattr(mode, 'value', mode)))
 
     history = prepare_history(conversation_history)
 

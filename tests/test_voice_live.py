@@ -497,7 +497,7 @@ def test_live_websocket_passes_authenticated_user_id_to_voice_processing(
     assert stream_turn.call_args.kwargs["user_id"] == "test-user"
     assert stream_turn.call_args.kwargs["conversation_history"] == []
     assert stream_turn.call_args.kwargs["audio_output_format"] == "mp3"
-    assert usage_status.await_count == 2
+    assert usage_status.await_count == 1
 
 
 def test_live_voice_cleanup_retries_transient_error_and_swallows_final_failure(
