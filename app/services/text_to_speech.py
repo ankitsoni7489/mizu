@@ -168,6 +168,16 @@ def detect_explicit_language(text: str) -> str | None:
     return None
 
 
+
+_EXTRA_HINGLISH_STRONG = {
+    "kya", "kyun", "kyu", "kaise", "kaisa", "kaisi", "nahi", "nahin", "haan",
+    "hain", "hai", "batao", "bata", "karo", "karni", "karna", "mujhe", "tum",
+    "tumhe", "mera", "meri", "mere", "aaj", "kal", "abhi", "thoda", "zyada",
+    "bahut", "achha", "accha", "acha", "theek", "thik", "samajh", "suno",
+    "dekho", "bolo", "chalo", "bhai", "yaar", "kuch", "koi", "sab", "mera",
+    "raha", "rahi", "rahe", "gaya", "gayi", "hota", "hoti", "hoga", "hogi",
+}
+
 def detect_language(text: str) -> str:
     if not text or not text.strip():
         return "en"
@@ -182,15 +192,23 @@ def detect_language(text: str) -> str:
     word_list = re.findall(r"[a-zA-Z]+", text.lower())
     if not word_list:
         return "en"
-    hinglish_count = sum(1 for w in word_list if w in HINGLISH_INDICATORS)
-    strong_count = sum(1 for w in word_list if w in HINGLISH_STRONG_INDICATORS)
+    hinglish_count = sum(
+        1 for w in word_list
+        if w in HINGLISH_INDICATORS or w in _EXTRA_HINGLISH_STRONG
+    )
+    strong_count = sum(
+        1 for w in word_list
+        if w in HINGLISH_STRONG_INDICATORS or w in _EXTRA_HINGLISH_STRONG
+    )
     ratio = hinglish_count / len(word_list)
     if (
         (strong_count >= 1 and (len(word_list) <= 4 or ratio >= 0.25))
         or (hinglish_count >= 2 and ratio >= 0.25)
     ):
         return "hinglish"
-    if hinglish_count == 1 and len(word_list) <= 10:
+    if strong_count >= 1 and len(word_list) <= 7:
+        return "hinglish"
+    if hinglish_count == 1 and len(word_list) <= 4 and ratio >= 0.25:
         return "hinglish"
     return "en"
 
@@ -580,7 +598,7 @@ async def generate_speech(
         except asyncio.CancelledError:
             raise
         except Exception as error:
-            if not getattr(settings, "cartesia_fallback_enabled", False):
+            if not fallback_enabled:
                 logger.error(
                     "Cartesia primary TTS failed; fallback is disabled. "
                     "model=%s language=%s error_type=%s",

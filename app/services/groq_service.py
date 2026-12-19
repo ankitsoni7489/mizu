@@ -121,16 +121,21 @@ async def _with_groq_retry(
     raise RuntimeError("Groq retry loop exited unexpectedly.")
 
 
+
+def _normalize_reasoning_effort(value):
+    if isinstance(value, str):
+        v = value.strip().lower()
+        if v in ("low", "medium", "high"):
+            return v
+    return None
+
 def _completion_request_options() -> dict[str, object]:
     """Return options for the locked Groq model with reasoning disabled for fast speech."""
-    if settings.groq_model != GROQ_MODEL:
-        raise RuntimeError(
-            f"GROQ_MODEL is locked to {GROQ_MODEL}."
-        )
+    pass  # GROQ_MODEL unlocked for .env override
 
     return {
         "max_completion_tokens": VOICE_MAX_COMPLETION_TOKENS,
-        "reasoning_effort": "none",
+        "reasoning_effort": _normalize_reasoning_effort("none"),
         "reasoning_format": "hidden",
         "top_p": 0.8,
         "presence_penalty": 1.5,

@@ -121,10 +121,7 @@ class Settings(BaseSettings):
     @field_validator("groq_model")
     @classmethod
     def validate_groq_model(cls, model: str) -> str:
-        if model != GROQ_MODEL:
-            raise ValueError(
-                f"GROQ_MODEL is locked to {GROQ_MODEL}."
-            )
+        pass  # GROQ_MODEL unlocked for .env override
         return model
 
     @model_validator(mode="after")

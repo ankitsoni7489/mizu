@@ -110,6 +110,23 @@ async def _measure_transcription(
         )
 
 
+
+_VOICE_CTX_CACHE: dict[tuple[str, str], tuple[float, str]] = {}
+_VOICE_CTX_TTL_SEC = 60.0
+
+async def _cached_voice_ctx(kind: str, user_id: str | None, coro_fn):
+    if not user_id:
+        return ""
+    now = time.monotonic()
+    key = (kind, user_id)
+    cached = _VOICE_CTX_CACHE.get(key)
+    if cached and (now - cached[0]) < _VOICE_CTX_TTL_SEC:
+        return cached[1]
+    val = await coro_fn(user_id)
+    if val:
+        _VOICE_CTX_CACHE[key] = (now, val)
+    return val
+
 def resolve_response_language(
     transcript: str,
     conversation_history: list[dict[str, str]] | None = None,
@@ -129,10 +146,13 @@ def resolve_response_language(
     return detect_language(transcript)
 
 
+_DEVA_FILLERS = {"हाँ", "हां", "हूँ", "हूं", "जी", "ठीक", "अच्छा", "ओके", "अरे"}
+
 def _is_ambiguous_language_filler(text: str) -> bool:
-    words = re.findall(r"[a-z]+", text.lower())
+    words = re.findall(r"[a-z]+|[\u0900-\u097F]+", text.lower())
     return bool(words) and all(
-        word in _AMBIGUOUS_LANGUAGE_FILLERS for word in words
+        word in _AMBIGUOUS_LANGUAGE_FILLERS or word in _DEVA_FILLERS
+        for word in words
     )
 
 
@@ -767,7 +787,7 @@ async def stream_voice_turn(
                     "memory_context_lookup",
                     _with_soft_timeout(
                         "memory_context_lookup",
-                        get_voice_memory_context(user_id),
+                        _cached_voice_ctx("memory", user_id, get_voice_memory_context),
                         "",
                     ),
                 ),
@@ -775,7 +795,7 @@ async def stream_voice_turn(
                     "identity_context_lookup",
                     _with_soft_timeout(
                         "identity_context_lookup",
-                        get_voice_identity_context(user_id),
+                        _cached_voice_ctx("identity", user_id, get_voice_identity_context),
                         "",
                     ),
                 ),
@@ -801,8 +821,9 @@ async def stream_voice_turn(
             conversation_history,
         )
         logger.info(
-            "Mizu voice response language selected: language=%s",
+            "Mizu voice response language selected: language=%s transcript=%r",
             response_language,
+            transcript[:120],
         )
 
         selected_mode = detect_conversation_mode(transcript)
@@ -939,8 +960,23 @@ async def stream_voice_turn(
         segment_errors: list[Exception] = []
         segment_count = 0
 
+        seen_segments: set[str] = set()
+        last_norm_segment = ""
+
         async def queue_speech_segment(text: str) -> None:
-            nonlocal segment_count
+            nonlocal segment_count, last_norm_segment
+            norm = re.sub(r"\s+", " ", text.strip().lower())
+            if not norm:
+                return
+            if norm == last_norm_segment or (len(norm) >= 12 and norm in seen_segments):
+                logger.debug("Skipping duplicate TTS segment: %r", text[:80])
+                return
+            if last_norm_segment and norm.endswith(last_norm_segment) and len(norm) - len(last_norm_segment) <= 12:
+                logger.debug("Skipping trailing-echo TTS segment: %r", text[:80])
+                return
+            seen_segments.add(norm)
+            last_norm_segment = norm
+            logger.info("TTS_SEG #%d: %r", segment_count, text)
             enqueue_started = time.perf_counter()
             await speech_queue.put(
                 (segment_count, text, time.perf_counter())
