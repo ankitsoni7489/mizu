@@ -7,7 +7,7 @@ from app.core.config import Settings
 def _settings(**overrides):
     values = {
         "jwt_secret_key": "test-secret",
-        "cors_origins": ["http://localhost:5173"],
+        "cors_origins": ["http://localhost:5500"],
     }
     values.update(overrides)
     return Settings(_env_file=None, **values)
@@ -60,7 +60,7 @@ def test_production_configuration_requires_provider_credentials_and_https():
             database_provider="supabase",
             supabase_url=None,
             supabase_service_role_key=None,
-            cors_origins=["http://localhost:5173"],
+            cors_origins=["http://localhost:5500"],
         )
 
 
@@ -79,6 +79,50 @@ def test_valid_production_configuration_is_accepted():
     )
 
     assert config.environment == "production"
+
+
+def test_production_allows_explicit_loopback_cors_origins():
+    config = _settings(
+        environment="production",
+        jwt_secret_key="s" * 40,
+        groq_api_key="configured",
+        cartesia_api_key="configured",
+        cartesia_english_voice_id="english-voice-id",
+        cartesia_hindi_voice_id="hindi-voice-id",
+        database_provider="supabase",
+        supabase_url="https://project.supabase.co",
+        supabase_service_role_key="configured",
+        cors_origins=[
+            "https://aurenity.in",
+            "http://localhost:5500",
+            "http://127.0.0.1:5500",
+        ],
+    )
+
+    assert config.cors_origins == [
+        "https://aurenity.in",
+        "http://localhost:5500",
+        "http://127.0.0.1:5500",
+    ]
+
+
+def test_production_still_rejects_non_loopback_http_cors_origins():
+    with pytest.raises(
+        ValidationError,
+        match="production CORS origins must use HTTPS",
+    ):
+        _settings(
+            environment="production",
+            jwt_secret_key="s" * 40,
+            groq_api_key="configured",
+            cartesia_api_key="configured",
+            cartesia_english_voice_id="english-voice-id",
+            cartesia_hindi_voice_id="hindi-voice-id",
+            database_provider="supabase",
+            supabase_url="https://project.supabase.co",
+            supabase_service_role_key="configured",
+            cors_origins=["http://example.com"],
+        )
 
 
 def test_cartesia_requires_explicit_language_voice_ids():

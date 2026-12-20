@@ -23,7 +23,7 @@ MAX_IDENTITY_CONTEXT_CHARS = 80
 
 # Keep spoken voice replies concise while allowing room to mention support features.
 VOICE_MAX_COMPLETION_TOKENS = 128
-GROQ_CLIENT_TIMEOUT_SECONDS = 8.0
+GROQ_CLIENT_TIMEOUT_SECONDS = 15.0
 
 _ETERNIA_REFERENCE_PATTERN = re.compile(
     r"\b(?:eternia|expert connect|peer connect|black ?box|black ?room|"

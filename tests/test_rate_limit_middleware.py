@@ -64,7 +64,7 @@ async def test_auth_rate_limit_returns_429_and_retry_after():
 
 
 @pytest.mark.anyio
-async def test_websocket_rate_limit_closes_before_app_accepts():
+async def test_websocket_rate_limit_accepts_then_closes_with_retry_reason():
     sent = []
     calls = []
 
@@ -89,10 +89,14 @@ async def test_websocket_rate_limit_closes_before_app_accepts():
     await middleware(scope, _receive, send)
 
     assert len(calls) == 1
-    assert sent[-1] == {
-        "type": "websocket.close",
-        "code": 4408,
-    }
+    assert sent == [
+        {"type": "websocket.accept"},
+        {
+            "type": "websocket.close",
+            "code": 4408,
+            "reason": "Rate limit exceeded. Retry shortly.",
+        },
+    ]
 
 
 @pytest.mark.anyio

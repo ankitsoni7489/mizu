@@ -8,6 +8,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 GROQ_MODEL = "qwen/qwen3.8-27b"
+LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 
 class Settings(BaseSettings):
@@ -65,6 +66,8 @@ class Settings(BaseSettings):
 
     # CORS
     cors_origins: list[str] = [
+        "http://localhost:5500",
+        "http://127.0.0.1:5500",
         "http://localhost:5173",
         "http://127.0.0.1:5173",
     ]
@@ -190,7 +193,11 @@ class Settings(BaseSettings):
         elif not self.mongodb_uri or not self.mongodb_uri.strip():
             errors.append("MONGODB_URI is required")
 
-        if any(not origin.startswith("https://") for origin in self.cors_origins):
+        if any(
+            not origin.startswith("https://")
+            and urlsplit(origin).hostname not in LOOPBACK_HOSTS
+            for origin in self.cors_origins
+        ):
             errors.append("production CORS origins must use HTTPS")
 
         if errors:

@@ -1,3 +1,4 @@
+import logging
 import time
 from collections import OrderedDict, deque
 from collections.abc import Callable
@@ -5,6 +6,8 @@ from math import ceil
 from threading import RLock
 
 from starlette.types import ASGIApp, Receive, Scope, Send
+
+logger = logging.getLogger(__name__)
 
 
 class RateLimitMiddleware:
@@ -106,9 +109,16 @@ class RateLimitMiddleware:
             return
 
         if scope_type == "websocket":
+            logger.warning(
+                "WebSocket rate limit exceeded: path=%s retry_after=%d",
+                path,
+                retry_after,
+            )
+            await send({"type": "websocket.accept"})
             await send({
                 "type": "websocket.close",
                 "code": 4408,
+                "reason": "Rate limit exceeded. Retry shortly.",
             })
             return
 
