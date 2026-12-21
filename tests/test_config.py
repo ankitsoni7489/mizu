@@ -13,20 +13,43 @@ def _settings(**overrides):
     return Settings(_env_file=None, **values)
 
 
-def test_groq_model_defaults_to_locked_qwen_model():
+def test_llm_and_stt_model_defaults():
     assert _settings().groq_model == "qwen/qwen3.8-27b"
+    assert _settings().groq_fallback_model is None
+    assert _settings().memory_extraction_model == "qwen/qwen3.8-27b"
+    assert _settings().sarvam_stt_model == "saaras:v4"
+    assert _settings().sarvam_stt_mode == "translit"
+    assert _settings().sarvam_stt_keyterms == "Mizu,Saara"
+    assert _settings().sarvam_tts_model == "bulbul:v4-flash"
+    assert _settings().sarvam_tts_speaker == "simran_en_customer"
+    assert _settings().sarvam_tts_hindi_speaker == "simran_hi_conversation"
+    assert _settings().sarvam_tts_sample_rate == 24000
 
 
 def test_app_name_defaults_to_mizu():
     assert _settings().app_name == "Mizu AI"
 
 
-def test_groq_model_rejects_other_model_overrides():
-    with pytest.raises(
-        ValidationError,
-        match="GROQ_MODEL is locked to qwen/qwen3.8-27b",
-    ):
-        _settings(groq_model="llama-3.1-8b-instant")
+def test_llm_provider_and_models_are_configurable():
+    config = _settings(
+        llm_provider="openai",
+        llm_base_url="https://llm.example/v1",
+        llm_api_key="configured",
+        llm_model="custom-primary",
+        groq_fallback_model="custom-fallback",
+        memory_extraction_model="small-memory-model",
+        sarvam_stt_mode="codemix",
+        sarvam_api_key="configured",
+        tts_provider="sarvam",
+    )
+
+    assert config.llm_provider == "openai"
+    assert config.llm_base_url == "https://llm.example/v1"
+    assert config.llm_model == "custom-primary"
+    assert config.groq_fallback_model == "custom-fallback"
+    assert config.memory_extraction_model == "small-memory-model"
+    assert config.sarvam_stt_mode == "codemix"
+    assert config.tts_provider == "sarvam"
 
 
 def test_cors_origins_reject_wildcards_and_non_origin_paths():
@@ -172,3 +195,35 @@ def test_production_requires_cartesia_or_explicit_fallback():
         cors_origins=["https://mizu.example.com"],
     )
     assert config.cartesia_fallback_enabled is True
+
+
+def test_production_sarvam_requires_key_and_model_without_cartesia_voices():
+    with pytest.raises(
+        ValidationError,
+        match="SARVAM_API_KEY is required",
+    ):
+        _settings(
+            environment="production",
+            jwt_secret_key="s" * 40,
+            groq_api_key="configured",
+            tts_provider="sarvam",
+            sarvam_api_key=None,
+            database_provider="supabase",
+            supabase_url="https://project.supabase.co",
+            supabase_service_role_key="configured",
+            cors_origins=["https://mizu.example.com"],
+        )
+
+    config = _settings(
+        environment="production",
+        jwt_secret_key="s" * 40,
+        groq_api_key="configured",
+        tts_provider="sarvam",
+        sarvam_api_key="configured",
+        sarvam_tts_model="bulbul:v4-flash",
+        database_provider="supabase",
+        supabase_url="https://project.supabase.co",
+        supabase_service_role_key="configured",
+        cors_origins=["https://mizu.example.com"],
+    )
+    assert config.tts_provider == "sarvam"

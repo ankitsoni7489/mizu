@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import io
 import logging
 import os
@@ -40,6 +41,173 @@ AUDIO_PEAK_LIMIT = 0.95
 
 _edge_tts_semaphore = asyncio.Semaphore(EDGE_TTS_MAX_CONCURRENCY)
 _cartesia_client: httpx.AsyncClient | None = None
+_sarvam_tts_client: httpx.AsyncClient | None = None
+SARVAM_TTS_URL = "https://api.sarvam.ai/text-to-speech"
+
+_DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
+_LATIN_WORD_RE = re.compile(r"[A-Za-z]+")
+_TOKEN_RE = re.compile(r"[A-Za-z\u0900-\u097F]+|[^\w\s\u0900-\u097F]+|\s+")
+
+_PRESERVED_PROPER_NOUNS = {"mizu", "eternia", "saara"}
+
+# Common Romanized Hindi/Hinglish tokens mapped to natural Devanagari for hi-IN TTS.
+_ROMAN_TO_DEVANAGARI = {
+    "aaj": "आज",
+    "aap": "आप",
+    "aapka": "आपका",
+    "aapke": "आपके",
+    "aapki": "आपकी",
+    "aapko": "आपको",
+    "abhi": "अभी",
+    "acha": "अच्छा",
+    "achha": "अच्छा",
+    "accha": "अच्छा",
+    "arre": "अरे",
+    "aur": "और",
+    "bahut": "बहुत",
+    "bata": "बता",
+    "batao": "बताओ",
+    "bhai": "भाई",
+    "bilkul": "बिल्कुल",
+    "bohot": "बहुत",
+    "bolo": "बोलो",
+    "chahiye": "चाहिए",
+    "chalo": "चलो",
+    "dekho": "देखो",
+    "ek": "एक",
+    "gaya": "गया",
+    "gayi": "गई",
+    "haan": "हाँ",
+    "hai": "है",
+    "hain": "हैं",
+    "han": "हाँ",
+    "ho": "हो",
+    "hoga": "होगा",
+    "hogi": "होगी",
+    "hona": "होना",
+    "hoon": "हूँ",
+    "hota": "होता",
+    "hoti": "होती",
+    "hun": "हूँ",
+    "ji": "जी",
+    "kaisa": "कैसा",
+    "kaise": "कैसे",
+    "kaisi": "कैसी",
+    "kal": "कल",
+    "kar": "कर",
+    "karna": "करना",
+    "karni": "करनी",
+    "karo": "करो",
+    "karu": "करूँ",
+    "koi": "कोई",
+    "kuch": "कुछ",
+    "kya": "क्या",
+    "kyu": "क्यों",
+    "kyun": "क्यों",
+    "kyunki": "क्योंकि",
+    "lagta": "लगता",
+    "lagti": "लगती",
+    "main": "मैं",
+    "matlab": "मतलब",
+    "mera": "मेरा",
+    "mere": "मेरे",
+    "meri": "मेरी",
+    "mujhe": "मुझे",
+    "mujhse": "मुझसे",
+    "nahi": "नहीं",
+    "nahin": "नहीं",
+    "namaskar": "नमस्कार",
+    "namaste": "नमस्ते",
+    "ok": "ठीक",
+    "okay": "ठीक",
+    "pasand": "पसंद",
+    "raha": "रहा",
+    "rahe": "रहे",
+    "rahi": "रही",
+    "sab": "सब",
+    "sahi": "सही",
+    "samajh": "समझ",
+    "sunao": "सुनाओ",
+    "suno": "सुनो",
+    "tera": "आपका",
+    "tere": "आपके",
+    "teri": "आपकी",
+    "theek": "ठीक",
+    "thik": "ठीक",
+    "thoda": "थोड़ा",
+    "tum": "तुम",
+    "tumhara": "तुम्हारा",
+    "tumhari": "तुम्हारी",
+    "tumhe": "तुम्हें",
+    "woh": "वह",
+    "yaar": "यार",
+    "ye": "यह",
+    "yeh": "यह",
+    "zyada": "ज़्यादा",
+}
+
+# English loanwords/cognates rewritten to Devanagari in pure Hindi mode so TTS
+# uses native Indic phonetics instead of English-accented readings.
+_HINDI_COGNATE_TO_DEVANAGARI = {
+    "app": "ऐप",
+    "audio": "ऑडियो",
+    "call": "कॉल",
+    "chat": "चैट",
+    "click": "क्लिक",
+    "email": "ईमेल",
+    "feature": "सुविधा",
+    "features": "सुविधाएँ",
+    "file": "फ़ाइल",
+    "help": "मदद",
+    "internet": "इंटरनेट",
+    "link": "लिंक",
+    "message": "संदेश",
+    "minute": "मिनट",
+    "minutes": "मिनट",
+    "note": "नोट",
+    "notes": "नोट्स",
+    "password": "पासवर्ड",
+    "problem": "समस्या",
+    "report": "विवरण",
+    "screen": "स्क्रीन",
+    "second": "सेकंड",
+    "seconds": "सेकंड",
+    "share": "साझा",
+    "support": "सहायता",
+    "system": "प्रणाली",
+    "test": "जाँच",
+    "time": "समय",
+    "update": "अपडेट",
+    "video": "वीडियो",
+    "website": "वेबसाइट",
+}
+
+
+def _resolve_sarvam_api_key() -> str:
+    return (
+        settings.sarvam_api_key
+        or os.getenv("SARVAM_API_KEY")
+        or ""
+    ).strip().strip('"').strip("'")
+
+
+def _resolve_sarvam_dict_id() -> str | None:
+    dict_id = (
+        getattr(settings, "sarvam_tts_dict_id", None)
+        or os.getenv("SARVAM_TTS_DICT_ID")
+        or ""
+    ).strip()
+    return dict_id or None
+
+
+def _resolve_sarvam_enable_preprocessing() -> bool | None:
+    env_val = os.getenv("SARVAM_TTS_ENABLE_PREPROCESSING")
+    if env_val is not None and env_val.strip() != "":
+        return env_val.strip().lower() in {"1", "true", "yes", "on"}
+    configured = getattr(settings, "sarvam_tts_enable_preprocessing", None)
+    if isinstance(configured, bool):
+        return configured
+    return None
 
 
 def _get_cartesia_client() -> httpx.AsyncClient:
@@ -58,10 +226,27 @@ def _get_cartesia_client() -> httpx.AsyncClient:
 
 
 async def close_cartesia_client() -> None:
-    global _cartesia_client
-    if _cartesia_client is not None and not _cartesia_client.is_closed:
-        await _cartesia_client.aclose()
-    _cartesia_client = None
+    global _cartesia_client, _sarvam_tts_client
+    try:
+        if _cartesia_client is not None and not _cartesia_client.is_closed:
+            await _cartesia_client.aclose()
+    finally:
+        _cartesia_client = None
+        try:
+            if _sarvam_tts_client is not None and not _sarvam_tts_client.is_closed:
+                await _sarvam_tts_client.aclose()
+        finally:
+            _sarvam_tts_client = None
+
+
+def _get_sarvam_tts_client() -> httpx.AsyncClient:
+    global _sarvam_tts_client
+    if _sarvam_tts_client is None or _sarvam_tts_client.is_closed:
+        _sarvam_tts_client = httpx.AsyncClient(
+            timeout=httpx.Timeout(settings.sarvam_tts_timeout_seconds),
+            limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+        )
+    return _sarvam_tts_client
 
 
 def _find_ffmpeg() -> str | None:
@@ -100,7 +285,7 @@ def _get_ffmpeg_path() -> str:
 
 
 HINGLISH_INDICATORS = {
-    "aap", "aapka", "aapki", "aapko", "abhi", "acha", "achha",
+    "aap", "aapka", "aapke", "aapki", "aapko", "abhi", "acha", "achha",
     "aaj", "arre", "bahut", "batao", "bilkul", "bohot", "chahiye",
     "haan", "han", "ji", "namaskar", "namaste",
     "hai", "hain", "ho", "hona", "hoon", "hun", "kaisa", "kaisi",
@@ -111,7 +296,7 @@ HINGLISH_INDICATORS = {
     "yeh", "ye", "woh",
 }
 HINGLISH_STRONG_INDICATORS = {
-    "aap", "aapka", "aapki", "aapko", "bahut", "bohot", "chahiye",
+    "aap", "aapka", "aapke", "aapki", "aapko", "bahut", "bohot", "chahiye",
     "kyunki", "lagta", "lagti", "mera", "mere", "meri", "mujhe",
     "mujhse", "nahi", "nahin", "pasand", "raha", "rahi", "thoda",
     "tumhara", "tumhari", "tumhe", "yaar",
@@ -168,15 +353,15 @@ def detect_explicit_language(text: str) -> str | None:
     return None
 
 
-
 _EXTRA_HINGLISH_STRONG = {
     "kya", "kyun", "kyu", "kaise", "kaisa", "kaisi", "nahi", "nahin", "haan",
     "hain", "hai", "batao", "bata", "karo", "karni", "karna", "mujhe", "tum",
     "tumhe", "mera", "meri", "mere", "aaj", "kal", "abhi", "thoda", "zyada",
     "bahut", "achha", "accha", "acha", "theek", "thik", "samajh", "suno",
-    "dekho", "bolo", "chalo", "bhai", "yaar", "kuch", "koi", "sab", "mera",
+    "dekho", "bolo", "chalo", "bhai", "yaar", "kuch", "koi", "sab",
     "raha", "rahi", "rahe", "gaya", "gayi", "hota", "hoti", "hoga", "hogi",
 }
+
 
 def detect_language(text: str) -> str:
     if not text or not text.strip():
@@ -186,24 +371,35 @@ def detect_language(text: str) -> str:
     if requested_language:
         return requested_language
 
-    if re.search(r"[\u0900-\u097F]", text):
+    word_list = _LATIN_WORD_RE.findall(text.lower())
+    has_devanagari = _DEVANAGARI_RE.search(text) is not None
+    if has_devanagari and not word_list:
         return "hi"
 
-    word_list = re.findall(r"[a-zA-Z]+", text.lower())
     if not word_list:
         return "en"
     hinglish_count = sum(
-        1 for w in word_list
-        if w in HINGLISH_INDICATORS or w in _EXTRA_HINGLISH_STRONG
+        1
+        for w in word_list
+        if (
+            w in HINGLISH_INDICATORS
+            or w in HINGLISH_STRONG_INDICATORS
+            or w in _EXTRA_HINGLISH_STRONG
+        )
     )
     strong_count = sum(
-        1 for w in word_list
+        1
+        for w in word_list
         if w in HINGLISH_STRONG_INDICATORS or w in _EXTRA_HINGLISH_STRONG
     )
     ratio = hinglish_count / len(word_list)
-    if (
-        (strong_count >= 1 and (len(word_list) <= 4 or ratio >= 0.25))
-        or (hinglish_count >= 2 and ratio >= 0.25)
+    if has_devanagari:
+        if strong_count or len(word_list) >= 2:
+            return "hinglish"
+        return "hi"
+
+    if (strong_count >= 1 and (len(word_list) <= 4 or ratio >= 0.1)) or (
+        hinglish_count >= 2 and ratio >= 0.25
     ):
         return "hinglish"
     if strong_count >= 1 and len(word_list) <= 7:
@@ -222,17 +418,83 @@ def get_hindi_voice_candidates() -> list[str]:
 
 
 _ALLOWED_PUNCTUATION = {
-    ".", ",", "?", "!", ";", ":", "\u0964", "'", "\u2019"
+    ".", ",", "?", "!", ";", ":", "\u0964", "'", "\u2019",
 }
 _MARKDOWN_OR_HTML_HINT = re.compile(
     r"[`*_~<>|#\[\]]|https?://|www\.|\.{2,}|[\u2014\u2013]"
 )
 
 
-def prepare_speech_text(text: str) -> str:
+def collapse_repeated_words(text: str) -> str:
+    """Remove adjacent duplicate Latin or Devanagari words."""
+    matches = list(
+        re.finditer(r"[\w\u0900-\u0963\u0966-\u097F]+", text, re.UNICODE)
+    )
+    if len(matches) < 2:
+        return text
+
+    output = []
+    cursor = 0
+    previous_word = None
+    for match in matches:
+        separator = text[cursor:match.start()]
+        word = match.group()
+        if (
+            previous_word == word.casefold()
+            and not separator.strip(" \t\r\n,;:!?")
+        ):
+            cursor = match.end()
+            continue
+        output.extend((separator, word))
+        cursor = match.end()
+        previous_word = word.casefold()
+    output.append(text[cursor:])
+    return "".join(output)
+
+
+def _normalize_for_language_tts(text: str, selected_language: str) -> str:
+    """Align script, cognates, and cadence before TTS."""
+    if selected_language == "en":
+        return text
+
+    tokens = _TOKEN_RE.findall(text)
+    if not tokens:
+        return text
+
+    converted: list[str] = []
+    for token in tokens:
+        if _LATIN_WORD_RE.fullmatch(token):
+            lower = token.lower()
+            if lower in _PRESERVED_PROPER_NOUNS:
+                converted.append(token)
+                continue
+            mapped = _ROMAN_TO_DEVANAGARI.get(lower)
+            if mapped:
+                converted.append(mapped)
+                continue
+            if selected_language == "hi":
+                cognate = _HINDI_COGNATE_TO_DEVANAGARI.get(lower)
+                if cognate:
+                    converted.append(cognate)
+                    continue
+                converted.append(lower)
+                continue
+        converted.append(token)
+
+    normalized = "".join(converted)
+    if selected_language == "hi":
+        normalized = re.sub(
+            r"(?<=[\u0900-\u097F])\.(?=\s|\$)",
+            "\u0964",
+            normalized,
+        )
+    return re.sub(r"\s+", " ", normalized).strip()
+
+
+def prepare_speech_text(text: str, language: str | None = None) -> str:
     if not isinstance(text, str):
         raise ValueError("Speech text must be a string.")
-    text = unicodedata.normalize("NFC", text)
+    text = collapse_repeated_words(unicodedata.normalize("NFC", text))
     if _MARKDOWN_OR_HTML_HINT.search(text):
         text = re.sub(r"```[\s\S]*?```", " ", text).replace("```", " ")
         text = re.sub(r"`[^`]*`", " ", text)
@@ -270,6 +532,16 @@ def prepare_speech_text(text: str) -> str:
     text = re.sub(r"\s+([,.!?;:\u0964])", r"\1", text)
     text = re.sub(r"([,.!?;:\u0964])(?=\S)", r"\1 ", text)
     text = re.sub(r"\s+", " ", text).strip()
+
+    resolved_lang = (
+        language.strip().lower()
+        if isinstance(language, str) and language.strip()
+        else detect_language(text)
+    )
+    if resolved_lang not in {"en", "hi", "hinglish"}:
+        resolved_lang = detect_language(text)
+    text = _normalize_for_language_tts(text, resolved_lang)
+
     if not any(unicodedata.category(char)[0] in {"L", "N"} for char in text):
         raise ValueError("Speech text contains no speakable characters.")
     return text
@@ -278,7 +550,7 @@ def prepare_speech_text(text: str) -> str:
 def validate_wav(audio_data: bytes) -> bytes:
     if not audio_data or len(audio_data) < 44:
         raise RuntimeError("Generated audio is empty or incomplete.")
-    if audio_data[:4] != b"RIFF" or audio_data[8:12] != b"WAVE":
+    if audio_data[:4] != b"RIFF" or audio_data != b"WAVE":
         raise RuntimeError("Generated audio has an invalid WAV header.")
     return audio_data
 
@@ -370,6 +642,8 @@ async def generate_cartesia_speech(
     voice: str | None = None,
     language: str | None = None,
     output_format: Literal["wav", "mp3"] = "wav",
+    *,
+    prepared: bool = False,
 ) -> bytes:
     if output_format not in {"wav", "mp3"}:
         raise ValueError("Unsupported TTS output format.")
@@ -383,6 +657,7 @@ async def generate_cartesia_speech(
         if language in {"en", "hi", "hinglish"}
         else detect_language(text)
     )
+    transcript = text if prepared else prepare_speech_text(text, language=selected_language)
     voice_id, cartesia_language = _resolve_cartesia_voice_and_language(
         selected_language=selected_language,
         voice=voice,
@@ -406,7 +681,7 @@ async def generate_cartesia_speech(
 
     payload = {
         "model_id": model_id,
-        "transcript": text,
+        "transcript": transcript,
         "voice": {
             "mode": "id",
             "id": voice_id,
@@ -442,6 +717,103 @@ async def generate_cartesia_speech(
     return audio
 
 
+def _resolve_sarvam_speaker(selected_language: str, voice: str | None = None) -> str:
+    if voice and voice.strip():
+        return voice.strip()
+    if selected_language == "en":
+        speaker = (getattr(settings, "sarvam_tts_speaker", None) or "").strip()
+    else:
+        speaker = (
+            getattr(settings, "sarvam_tts_hindi_speaker", None)
+            or getattr(settings, "sarvam_tts_speaker", None)
+            or ""
+        ).strip()
+    if not speaker:
+        raise RuntimeError("The Sarvam TTS speaker is not configured.")
+    return speaker
+
+
+async def generate_sarvam_speech(
+    text: str,
+    voice: str | None = None,
+    language: str | None = None,
+    output_format: Literal["wav", "mp3"] = "wav",
+    *,
+    prepared: bool = False,
+) -> bytes:
+    if output_format not in {"wav", "mp3"}:
+        raise ValueError("Unsupported TTS output format.")
+
+    api_key = _resolve_sarvam_api_key()
+    if not api_key:
+        raise RuntimeError("Sarvam API key is not configured.")
+
+    selected_language = (
+        language
+        if language in {"en", "hi", "hinglish"}
+        else detect_language(text)
+    )
+    prepared_text = text if prepared else prepare_speech_text(text, language=selected_language)
+    language_code = "en-IN" if selected_language == "en" else "hi-IN"
+    speaker = _resolve_sarvam_speaker(selected_language, voice)
+    pace = 0.94 if selected_language == "hi" else 1.0
+    dict_id = _resolve_sarvam_dict_id()
+    enable_preprocessing = _resolve_sarvam_enable_preprocessing()
+
+    payload: dict[str, object] = {
+        "text": prepared_text,
+        "model": settings.sarvam_tts_model,
+        "speaker": speaker,
+        "language_code": language_code,
+        "pace": pace,
+        "speech_sample_rate": settings.sarvam_tts_sample_rate,
+        "output_audio_codec": output_format,
+    }
+    if dict_id:
+        payload["dict_id"] = dict_id
+    if enable_preprocessing is not None:
+        payload["enable_preprocessing"] = enable_preprocessing
+
+    logger.info(
+        "Sarvam TTS request. language=%s target_language_code=%s speaker=%s "
+        "pace=%.2f dict_id=%s preprocessing=%s chars=%d",
+        selected_language,
+        language_code,
+        speaker,
+        pace,
+        dict_id or "none",
+        enable_preprocessing if enable_preprocessing is not None else "default",
+        len(prepared_text),
+    )
+
+    client = _get_sarvam_tts_client()
+    response = await client.post(
+        SARVAM_TTS_URL,
+        headers={"api-subscription-key": api_key},
+        json=payload,
+    )
+    if response.status_code >= 400:
+        raise RuntimeError(
+            f"Sarvam TTS HTTP {response.status_code}: {response.text[:240]}"
+        )
+
+    audios = response.json().get("audios")
+    if not isinstance(audios, list) or not audios or not isinstance(audios[0], str):
+        raise RuntimeError("Sarvam TTS returned no audio.")
+    try:
+        audio = base64.b64decode(audios[0], validate=True)
+    except ValueError as error:
+        raise RuntimeError("Sarvam TTS returned invalid base64 audio.") from error
+    if not audio:
+        raise RuntimeError("Sarvam TTS returned empty audio.")
+    if output_format == "wav":
+        try:
+            return validate_wav(audio)
+        except RuntimeError:
+            return await asyncio.to_thread(_run_ffmpeg, audio)
+    return audio
+
+
 async def _synthesize_with_voice(text: str, voice: str) -> bytes:
     async with _edge_tts_semaphore:
         communicator = edge_tts.Communicate(
@@ -464,6 +836,8 @@ async def generate_edge_speech(
     voice: str | None = None,
     language: str | None = None,
     output_format: Literal["wav", "mp3"] = "wav",
+    *,
+    prepared: bool = False,
 ) -> bytes:
     if output_format not in {"wav", "mp3"}:
         raise ValueError("Unsupported TTS output format.")
@@ -473,6 +847,7 @@ async def generate_edge_speech(
         if language in {"en", "hi", "hinglish"}
         else detect_language(text)
     )
+    prepared_text = text if prepared else prepare_speech_text(text, language=selected_language)
     if selected_language == "en":
         expected_locale = "en-"
     else:
@@ -488,7 +863,7 @@ async def generate_edge_speech(
     t0 = time.perf_counter()
     try:
         mp3_audio = await _synthesize_with_voice(
-            text=text,
+            text=prepared_text,
             voice=selected_voice,
         )
         edge_ms = (time.perf_counter() - t0) * 1000.0
@@ -497,7 +872,7 @@ async def generate_edge_speech(
                 "Edge TTS synthesized segment. language=%s voice=%s chars=%d format=mp3 edge_ms=%.1f",
                 selected_language,
                 selected_voice,
-                len(text),
+                len(prepared_text),
                 edge_ms,
             )
             return mp3_audio
@@ -510,7 +885,7 @@ async def generate_edge_speech(
             "Edge TTS synthesized segment. language=%s voice=%s chars=%d format=wav edge_ms=%.1f ffmpeg_ms=%.1f total_ms=%.1f",
             selected_language,
             selected_voice,
-            len(text),
+            len(prepared_text),
             edge_ms,
             ffmpeg_ms,
             total_ms,
@@ -547,9 +922,6 @@ async def generate_speech(
 ) -> bytes:
     if not isinstance(text, str) or not text.strip():
         raise ValueError("Speech text cannot be empty.")
-    text = prepare_speech_text(text)
-    if len(text) > MAX_INPUT_LENGTH:
-        raise ValueError(f"Speech text exceeds the {MAX_INPUT_LENGTH}-character limit.")
     selected_language = (
         language.strip().lower()
         if isinstance(language, str) and language.strip()
@@ -557,6 +929,10 @@ async def generate_speech(
     )
     if selected_language not in {"en", "hi", "hinglish"}:
         selected_language = detect_language(text)
+
+    prepared_text = prepare_speech_text(text, language=selected_language)
+    if len(prepared_text) > MAX_INPUT_LENGTH:
+        raise ValueError(f"Speech text exceeds the {MAX_INPUT_LENGTH}-character limit.")
 
     provider = (
         os.getenv("TTS_PROVIDER")
@@ -569,10 +945,11 @@ async def generate_speech(
         if voice and voice.strip() == resolved_voice:
             resolved_voice = _resolve_edge_voice(selected_language, voice)
         return await generate_edge_speech(
-            text=text,
+            text=prepared_text,
             voice=resolved_voice,
             language=selected_language,
             output_format=output_format,
+            prepared=True,
         )
 
     if provider == "cartesia":
@@ -582,18 +959,20 @@ async def generate_speech(
                 raise RuntimeError("Cartesia API key is not configured; Edge TTS fallback is disabled.")
             edge_voice = _resolve_edge_voice(selected_language)
             return await generate_edge_speech(
-                text=text,
+                text=prepared_text,
                 voice=edge_voice,
                 language=selected_language,
                 output_format=output_format,
+                prepared=True,
             )
         try:
             _resolve_cartesia_voice_and_language(selected_language, voice)
             return await generate_cartesia_speech(
-                text=text,
+                text=prepared_text,
                 voice=voice,
                 language=selected_language,
                 output_format=output_format,
+                prepared=True,
             )
         except asyncio.CancelledError:
             raise
@@ -616,10 +995,55 @@ async def generate_speech(
                 type(error).__name__,
             )
             return await generate_edge_speech(
-                text=text,
+                text=prepared_text,
                 voice=edge_voice,
                 language=selected_language,
                 output_format=output_format,
+                prepared=True,
+            )
+
+    if provider == "sarvam":
+        try:
+            return await generate_sarvam_speech(
+                text=prepared_text,
+                voice=voice,
+                language=selected_language,
+                output_format=output_format,
+                prepared=True,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as sarvam_error:
+            if (settings.cartesia_api_key or "").strip():
+                try:
+                    return await generate_cartesia_speech(
+                        text=prepared_text,
+                        voice=None,
+                        language=selected_language,
+                        output_format=output_format,
+                        prepared=True,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as cartesia_error:
+                    logger.warning(
+                        "Sarvam and Cartesia TTS failed; using Edge TTS. "
+                        "sarvam_error=%s cartesia_error_type=%s",
+                        type(sarvam_error).__name__,
+                        type(cartesia_error).__name__,
+                    )
+            else:
+                logger.warning(
+                    "Sarvam TTS failed; using Edge TTS. error_type=%s",
+                    type(sarvam_error).__name__,
+                )
+            edge_voice = _resolve_edge_voice(selected_language)
+            return await generate_edge_speech(
+                text=prepared_text,
+                voice=edge_voice,
+                language=selected_language,
+                output_format=output_format,
+                prepared=True,
             )
 
     raise ValueError(f"Unsupported TTS provider: {provider}")

@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import contextlib
 import hashlib
 import json
@@ -20,6 +21,7 @@ from app.repositories.voice_session_repository import voice_session_repository
 from app.services.acoustic_emotion_service import sanitize_vocal_cue
 from app.services.speech_to_text import (
     SUPPORTED_AUDIO_TYPES,
+    collapse_repeated_words,
     normalize_audio_type,
 )
 from app.services.voice_context_cache import voice_context_cache
@@ -225,14 +227,18 @@ async def live_voice(websocket: WebSocket):
         filename = DEFAULT_FILENAME
         content_type = DEFAULT_CONTENT_TYPE
         audio_started = False
+        active_turn_id: int | str | None = None
         audio_upload_started_at: float | None = None
         page_context: dict[str, object] | None = None
+        session_language_state: dict[str, object] = {}
+        session_history: list[dict[str, str]] | None = None
 
         async def process_audio_turn(
             audio_data: bytes,
             turn_filename: str,
             turn_content_type: str,
             turn_page_context: dict[str, object] | None,
+            turn_id: int | str | None,
         ):
             """
             Run the progressive voice pipeline.
@@ -240,37 +246,37 @@ async def live_voice(websocket: WebSocket):
             Transcript metadata, MP3 segments and final response are
             forwarded as soon as the service yields each event.
             """
-            nonlocal processing_task
+            nonlocal processing_task, session_history
             try:
-                # Fetch recent messages with a small limit for low-latency turns.
-                history_result = await conversation_repository.get_messages(
-                    conversation_id=conversation_id,
-                    user_id=user_id,
-                    skip=0,
-                    limit=12,
-                )
-
-                if (
-                    not isinstance(history_result, tuple)
-                    or len(history_result) != 2
-                    or history_result[0] is None
-                ):
-                    raise RuntimeError(
-                        "Unable to retrieve conversation history."
+                if session_history is None:
+                    history_result = await conversation_repository.get_messages(
+                        conversation_id=conversation_id,
+                        user_id=user_id,
+                        skip=0,
+                        limit=12,
                     )
 
-                messages, _ = history_result
+                    if (
+                        not isinstance(history_result, tuple)
+                        or len(history_result) != 2
+                        or history_result[0] is None
+                    ):
+                        raise RuntimeError(
+                            "Unable to retrieve conversation history."
+                        )
 
-                history = [
-                    {
-                        "role": item["role"],
-                        "content": item["content"],
-                    }
-                    for item in messages
-                    if isinstance(item, dict)
-                    and item.get("role") in ("user", "assistant")
-                    and item.get("content")
-                ]
+                    messages, _ = history_result
+                    session_history = [
+                        {
+                            "role": item["role"],
+                            "content": collapse_repeated_words(item["content"]),
+                        }
+                        for item in messages
+                        if isinstance(item, dict)
+                        and item.get("role") in ("user", "assistant")
+                        and item.get("content")
+                    ]
+                history = list(session_history)
 
                 transcript: str | None = None
                 turn_completed = False
@@ -284,6 +290,7 @@ async def live_voice(websocket: WebSocket):
                     user_id=user_id,
                     page_context=turn_page_context,
                     audio_output_format="mp3",
+                    session_language_state=session_language_state,
                 ):
                     if not isinstance(event, dict):
                         raise RuntimeError(
@@ -305,13 +312,15 @@ async def live_voice(websocket: WebSocket):
                                 "Voice service returned an empty transcript."
                             )
 
-                        transcript = event_transcript
+                        transcript = collapse_repeated_words(event_transcript)
 
                         message: dict[str, object] = {
                             "type": "transcript",
                             "text": transcript,
                             "mode": mode,
                         }
+                        if turn_id is not None:
+                            message["turn_id"] = turn_id
                         vocal_cue = sanitize_vocal_cue(
                             event.get("vocal_cue")
                         )
@@ -331,11 +340,20 @@ async def live_voice(websocket: WebSocket):
                                 "Voice service returned an invalid audio segment."
                             )
 
-                        await websocket.send_bytes(audio_segment)
+                        if turn_id is None:
+                            await websocket.send_bytes(audio_segment)
+                        else:
+                            await websocket.send_json({
+                                "type": "audio",
+                                "turn_id": turn_id,
+                                "audio": base64.b64encode(
+                                    audio_segment
+                                ).decode("ascii"),
+                            })
 
                     # Send response immediately and persist turns in background.
                     elif event_type == "complete":
-                        reply = event.get("reply")
+                        raw_reply = event.get("reply")
                         mode = event.get("mode")
 
                         if not isinstance(transcript, str):
@@ -343,39 +361,51 @@ async def live_voice(websocket: WebSocket):
                                 "Voice service completed without transcript metadata."
                             )
 
-                        if not isinstance(reply, str) or not reply.strip():
+                        if not isinstance(raw_reply, str) or not raw_reply.strip():
                             raise RuntimeError(
                                 "Voice service returned an empty response."
                             )
+
+                        reply = collapse_repeated_words(raw_reply)
 
                         current_task = asyncio.current_task()
 
                         if current_task and current_task.cancelling():
                             return
 
-                        _fire_and_forget(
-                            conversation_repository.add_message(
+                        session_history.extend([
+                            {"role": "user", "content": transcript},
+                            {"role": "assistant", "content": reply},
+                        ])
+
+                        async def persist_completed_turn() -> None:
+                            await conversation_repository.add_message(
                                 conversation_id=conversation_id,
                                 user_id=user_id,
                                 role="user",
                                 content=transcript,
-                            ),
-                            name="mizu-live-save-user",
-                        )
-                        _fire_and_forget(
-                            conversation_repository.add_message(
+                            )
+                            await conversation_repository.add_message(
                                 conversation_id=conversation_id,
                                 user_id=user_id,
                                 role="assistant",
                                 content=reply,
-                            ),
-                            name="mizu-live-save-assistant",
+                            )
+
+                        _fire_and_forget(
+                            persist_completed_turn(),
+                            name="mizu-live-save-turn",
                         )
 
                         await websocket.send_json({
                             "type": "response",
                             "text": reply,
                             "mode": mode,
+                            **(
+                                {"turn_id": turn_id}
+                                if turn_id is not None
+                                else {}
+                            ),
                             "audio_format": event.get("audio_format", "mp3"),
                             "audio_available": event.get(
                                 "audio_available",
@@ -394,6 +424,11 @@ async def live_voice(websocket: WebSocket):
                         is_limit_reached = remaining_seconds == 0
                         await websocket.send_json({
                             "type": "turn_complete",
+                            **(
+                                {"turn_id": turn_id}
+                                if turn_id is not None
+                                else {}
+                            ),
                             "remaining_seconds": remaining_seconds,
                         })
 
@@ -429,15 +464,25 @@ async def live_voice(websocket: WebSocket):
                     await websocket.send_json({
                         "type": "error",
                         "detail": str(exc),
+                        **(
+                            {"turn_id": turn_id}
+                            if turn_id is not None
+                            else {}
+                        ),
                     })
                 except Exception:
                     pass
 
             except Exception as error:
-                if getattr(error, "status_code", None) == 429:
+                status_code = getattr(error, "status_code", None)
+                if status_code == 403:
                     logger.warning(
-                        "Live voice turn was rate-limited by Groq; "
-                        "returning a retry-later response."
+                        "Live voice turn hit daily quota/permission rejection (403)."
+                    )
+                    error_detail = DAILY_VOICE_LIMIT_DETAIL
+                elif status_code == 429:
+                    logger.warning(
+                        "Live voice turn was rate-limited by LLM provider (429)."
                     )
                     error_detail = (
                         "Mizu is busy right now. Please try again shortly."
@@ -452,6 +497,16 @@ async def live_voice(websocket: WebSocket):
                     await websocket.send_json({
                         "type": "error",
                         "detail": error_detail,
+                        **(
+                            {"status_code": status_code}
+                            if isinstance(status_code, int)
+                            else {}
+                        ),
+                        **(
+                            {"turn_id": turn_id}
+                            if turn_id is not None
+                            else {}
+                        ),
                     })
                 except Exception:
                     pass
@@ -628,6 +683,7 @@ async def live_voice(websocket: WebSocket):
 
             # Interrupt thinking, generation or speech synthesis.
             if event_type == "interrupt":
+                interrupt_turn_id = event.get("turn_id")
                 if processing_task is not None and not processing_task.done():
                     processing_task.cancel()
 
@@ -640,10 +696,20 @@ async def live_voice(websocket: WebSocket):
 
                     await websocket.send_json({
                         "type": "interrupted",
+                        **(
+                            {"turn_id": interrupt_turn_id}
+                            if interrupt_turn_id is not None
+                            else {}
+                        ),
                     })
                 else:
                     await websocket.send_json({
                         "type": "interrupt_acknowledged",
+                        **(
+                            {"turn_id": interrupt_turn_id}
+                            if interrupt_turn_id is not None
+                            else {}
+                        ),
                     })
 
                 continue
@@ -660,6 +726,19 @@ async def live_voice(websocket: WebSocket):
                     await websocket.send_json({
                         "type": "error",
                         "detail": "An audio turn is already in progress.",
+                    })
+                    continue
+
+                turn_id = event.get("turn_id")
+                if turn_id is not None and (
+                    isinstance(turn_id, bool)
+                    or not isinstance(turn_id, (int, str))
+                    or (isinstance(turn_id, int) and turn_id < 0)
+                    or (isinstance(turn_id, str) and len(turn_id) > 64)
+                ):
+                    await websocket.send_json({
+                        "type": "error",
+                        "detail": "Invalid audio turn ID.",
                     })
                     continue
 
@@ -722,17 +801,35 @@ async def live_voice(websocket: WebSocket):
                 total_bytes = 0
                 chunk_count = 0
                 audio_started = True
+                active_turn_id = turn_id
                 audio_upload_started_at = time.perf_counter()
 
                 await websocket.send_json({
                     "type": "audio_started",
+                    **(
+                        {"turn_id": active_turn_id}
+                        if active_turn_id is not None
+                        else {}
+                    ),
                 })
 
             elif event_type == "end_audio":
+                end_turn_id = event.get("turn_id")
                 if not audio_started:
                     await websocket.send_json({
                         "type": "error",
                         "detail": "No audio turn has been started.",
+                    })
+                    continue
+                if end_turn_id != active_turn_id:
+                    await websocket.send_json({
+                        "type": "error",
+                        "detail": "Audio turn ID does not match the active turn.",
+                        **(
+                            {"turn_id": end_turn_id}
+                            if end_turn_id is not None
+                            else {}
+                        ),
                     })
                     continue
 
@@ -802,6 +899,11 @@ async def live_voice(websocket: WebSocket):
 
                 await websocket.send_json({
                     "type": "processing",
+                    **(
+                        {"turn_id": active_turn_id}
+                        if active_turn_id is not None
+                        else {}
+                    ),
                 })
 
                 # Processing runs independently, allowing the receive
@@ -812,6 +914,7 @@ async def live_voice(websocket: WebSocket):
                         filename,
                         content_type,
                         page_context,
+                        active_turn_id,
                     )
                 )
 
@@ -890,3 +993,5 @@ async def live_voice(websocket: WebSocket):
                     "Live voice usage-session cleanup failed; "
                     "WebSocket teardown continues."
                 )
+            with contextlib.suppress(Exception):
+                await conversation_repository.get_daily_usage_status(user_id)

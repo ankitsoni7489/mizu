@@ -13,6 +13,7 @@ from app.db.factory import get_database_adapter
 from app.middleware.rate_limit import RateLimitMiddleware
 from app.services.acoustic_emotion_service import warmup_audio_decoder
 from app.services.groq_service import close_groq_client as close_chat_groq_client
+from app.services.groq_service import close_memory_extraction_client
 from app.services.speech_to_text import close_groq_client as close_stt_groq_client
 from app.services.text_to_speech import close_cartesia_client
 
@@ -160,7 +161,10 @@ async def lifespan(app: FastAPI):
                 try:
                     await close_chat_groq_client()
                 finally:
-                    await close_cartesia_client()
+                    try:
+                        await close_memory_extraction_client()
+                    finally:
+                        await close_cartesia_client()
         finally:
             await database.close()
 

@@ -1,4 +1,5 @@
 from inspect import signature
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -65,26 +66,257 @@ def test_current_voice_turn_language_is_explicit(
     assert instruction in prompt
 
 
-def test_completion_options_disable_qwen_reasoning():
+def test_completion_options_use_supported_low_repetition_settings():
     options = groq_service._completion_request_options()
 
-    assert options["reasoning_effort"] == "none"
-    assert options["max_completion_tokens"] == 128
-    assert options["reasoning_format"] == "hidden"
-    assert options["top_p"] == 0.8
-    assert options["presence_penalty"] == 1.5
+    assert options["max_completion_tokens"] == 1024
+    assert options["top_p"] == 0.85
+    assert options["presence_penalty"] == 0.25
+    assert options["frequency_penalty"] == 0.25
+    assert options["temperature"] >= 0.25
+    assert "reasoning_effort" not in options
+    assert "reasoning_format" not in options
     assert set(options).issubset(signature(AsyncCompletions.create).parameters)
 
 
-def test_completion_options_reject_non_locked_model(monkeypatch):
+def test_completion_temperature_is_clamped_to_nonzero_minimum(monkeypatch):
+    monkeypatch.setattr(groq_service.settings, "groq_temperature", 0.0)
+    assert groq_service._completion_request_options()["temperature"] == 0.25
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("hello hello, world", "hello, world"),
+        ("नमस्ते नमस्ते।", "नमस्ते।"),
+    ],
+)
+def test_collapse_repeated_words(text, expected):
+    assert groq_service.collapse_repeated_words(text) == expected
+
+
+def test_stream_sanitizer_removes_echoes_across_chunk_boundaries():
+    state = {}
+    assert groq_service._sanitize_stream_chunk("Hello there ", state) == (
+        "Hello there "
+    )
+    assert groq_service._sanitize_stream_chunk("there, friend.", state) == (
+        "friend."
+    )
+
+
+@pytest.mark.parametrize(
+    ("model", "reasoning_effort"),
+    [
+        ("openai/gpt-oss-20b", "low"),
+        ("openai/gpt-oss-120b", "low"),
+        ("qwen/qwen3.8-27b", "none"),
+    ],
+)
+def test_reasoning_models_use_hidden_low_overhead_options(
+    model,
+    reasoning_effort,
+):
+    options = groq_service._completion_request_options(model)
+
+    assert options["reasoning_effort"] == reasoning_effort
+    assert options["reasoning_format"] == "hidden"
+    assert {
+        "reasoning_effort",
+        "reasoning_format",
+    }.issubset(signature(AsyncCompletions.create).parameters)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("status_code", [403, 429])
+async def test_primary_model_rejection_fails_over_without_waiting(
+    monkeypatch,
+    status_code,
+):
+    class ProviderRejection(Exception):
+        response = type(
+            "Response",
+            (),
+            {"headers": {"retry-after": "7200"}},
+        )()
+
+        def __init__(self):
+            self.status_code = status_code
+
     monkeypatch.setattr(
         groq_service.settings,
         "groq_model",
-        "llama-3.1-8b-instant",
+        "primary-model",
+    )
+    monkeypatch.setattr(groq_service.settings, "llm_model", None)
+    monkeypatch.setattr(
+        groq_service.settings,
+        "groq_fallback_model",
+        "fallback-model",
+    )
+    requested_models = []
+
+    async def request(model):
+        requested_models.append(model)
+        if model == "primary-model":
+            raise ProviderRejection()
+        return "fallback response"
+
+    result = await groq_service._request_with_model_fallback(
+        request,
+        operation_name="test_completion",
     )
 
-    with pytest.raises(RuntimeError, match="GROQ_MODEL is locked"):
-        groq_service._completion_request_options()
+    assert result == "fallback response"
+    assert requested_models == ["primary-model", "fallback-model"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("primary_model", "expected_fallback"),
+    [
+        ("openai/gpt-oss-20b", "qwen/qwen3.8-27b"),
+        ("qwen/qwen3.8-27b", "openai/gpt-oss-20b"),
+    ],
+)
+async def test_known_groq_models_have_a_default_cross_model_fallback(
+    monkeypatch,
+    primary_model,
+    expected_fallback,
+):
+    monkeypatch.setattr(groq_service.settings, "groq_model", primary_model)
+    monkeypatch.setattr(groq_service.settings, "llm_model", None)
+    monkeypatch.setattr(groq_service.settings, "llm_provider", "groq")
+    monkeypatch.setattr(groq_service.settings, "groq_fallback_model", None)
+    requested_models = []
+
+    class RateLimit(Exception):
+        status_code = 429
+        response = type("Response", (), {"headers": {"retry-after": "7200"}})()
+
+    async def request(model):
+        requested_models.append(model)
+        if model == primary_model:
+            raise RateLimit()
+        return "fallback response"
+
+    result = await groq_service._request_with_model_fallback(
+        request,
+        operation_name="test_completion",
+    )
+
+    assert result == "fallback response"
+    assert requested_models == [primary_model, expected_fallback]
+
+
+@pytest.mark.anyio
+async def test_streaming_gpt_oss_request_uses_hidden_low_reasoning(
+    monkeypatch,
+):
+    captured = {}
+
+    class FakeStream:
+        def __aiter__(self):
+            async def chunks():
+                yield SimpleNamespace(
+                    id="stream-1",
+                    choices=[
+                        SimpleNamespace(
+                            finish_reason="stop",
+                            delta=SimpleNamespace(content="I hear you."),
+                            message=SimpleNamespace(content="I hear you."),
+                        )
+                    ],
+                )
+
+            return chunks()
+
+    class FakeCompletions:
+        async def create(self, **kwargs):
+            captured.update(kwargs)
+            return FakeStream()
+
+    client = SimpleNamespace(
+        chat=SimpleNamespace(completions=FakeCompletions())
+    )
+    monkeypatch.setattr(groq_service, "get_groq_client", lambda: client)
+    monkeypatch.setattr(
+        groq_service.settings,
+        "groq_model",
+        "openai/gpt-oss-20b",
+    )
+    monkeypatch.setattr(groq_service.settings, "llm_model", None)
+
+    response = [
+        chunk
+        async for chunk in groq_service.generate_reply_stream(
+            conversation_history=[
+                {"role": "user", "content": "I feel stressed."}
+            ],
+        )
+    ]
+
+    assert response == ["I hear you."]
+    assert captured["max_completion_tokens"] == 1024
+    assert captured["reasoning_effort"] == "low"
+    assert captured["reasoning_format"] == "hidden"
+
+
+@pytest.mark.anyio
+async def test_stream_returns_localized_fallback_when_both_models_are_limited(
+    monkeypatch,
+):
+    class RateLimit(Exception):
+        status_code = 429
+        response = type("Response", (), {"headers": {"retry-after": "7200"}})()
+
+    class FakeCompletions:
+        async def create(self, **_kwargs):
+            raise RateLimit()
+
+    client = SimpleNamespace(
+        chat=SimpleNamespace(completions=FakeCompletions())
+    )
+    monkeypatch.setattr(groq_service, "get_groq_client", lambda: client)
+    monkeypatch.setattr(groq_service.settings, "groq_model", "primary-model")
+    monkeypatch.setattr(groq_service.settings, "llm_model", None)
+    monkeypatch.setattr(
+        groq_service.settings,
+        "groq_fallback_model",
+        "fallback-model",
+    )
+
+    result = [
+        chunk
+        async for chunk in groq_service.generate_reply_stream(
+            conversation_history=[
+                {"role": "user", "content": "I feel stressed."}
+            ],
+            response_language="en",
+        )
+    ]
+
+    assert result == [groq_service._fallback_empty_reply("en")]
+
+
+def test_custom_provider_uses_openai_compatible_client(monkeypatch):
+    captured = {}
+    client = object()
+
+    def fake_openai_client(**kwargs):
+        captured.update(kwargs)
+        return client
+
+    monkeypatch.setattr(groq_service, "_groq_client", None)
+    monkeypatch.setattr(groq_service.settings, "llm_provider", "openai")
+    monkeypatch.setattr(groq_service.settings, "llm_base_url", "https://llm.test/v1")
+    monkeypatch.setattr(groq_service.settings, "llm_api_key", "test-key")
+    monkeypatch.setattr(groq_service, "AsyncOpenAI", fake_openai_client)
+
+    assert groq_service.get_groq_client() is client
+    assert captured["base_url"] == "https://llm.test/v1"
+    assert captured["api_key"] == "test-key"
+    assert captured["max_retries"] == 0
 
 
 def test_voice_prompt_requests_natural_spoken_cadence():
@@ -179,9 +411,7 @@ def test_language_specific_prompts_keep_script_and_feminine_voice_locked():
     assert "Avoid English sentences and unnecessary foreign fillers" in hindi_prompt
     assert "मैं करूँगी" in hindi_prompt
     assert "मैं समझ गई" in hindi_prompt
-    assert "Match the language of the user's current turn automatically" in (
-        english_prompt
-    )
+    assert "Use the selected response language" in english_prompt
 
 
 def test_prepare_history_bounds_old_context_and_preserves_latest_message():
@@ -199,7 +429,19 @@ def test_prepare_history_bounds_old_context_and_preserves_latest_message():
     assert len(prepared) == 4
     assert all(len(message["content"]) <= 420 for message in prepared[:-1])
     assert prepared[0]["content"].startswith("[Earlier content omitted] ")
-    assert prepared[-1]["content"] == latest_message.strip()
+    assert prepared[-1]["content"] == "Current turn latest"
+
+
+def test_prepare_history_collapses_adjacent_repeated_words():
+    history = [
+        {"role": "user", "content": "hello hello there"},
+        {"role": "assistant", "content": "नमस्ते नमस्ते"},
+    ]
+
+    assert groq_service.prepare_history(history) == [
+        {"role": "user", "content": "hello there"},
+        {"role": "assistant", "content": "नमस्ते"},
+    ]
 
 
 @pytest.mark.anyio
@@ -347,7 +589,11 @@ def test_language_preference_is_consistent_and_explicit_request_wins():
     normalized_prompt = " ".join(prompt.split())
 
     assert (
-        "Match the language of the user's current turn automatically"
+        "Use the selected response language" in normalized_prompt
+    )
+    assert (
+        "Honor an explicit session language preference until a new explicit "
+        "switch or a clear sustained shift"
         in normalized_prompt
     )
     assert "Honor a clear explicit language request" in normalized_prompt

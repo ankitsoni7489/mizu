@@ -22,6 +22,11 @@ from app.repositories.conversation_repository import (
     DAILY_VOICE_LIMIT_DETAIL,
     conversation_repository,
 )
+from app.services.speech_to_text import (
+    SUPPORTED_AUDIO_TYPES,
+    collapse_repeated_words,
+    normalize_audio_type,
+)
 from app.services.voice_service import process_voice_turn, stream_voice_turn
 
 logger = logging.getLogger(__name__)
@@ -32,18 +37,6 @@ router = APIRouter(
 )
 
 MAX_AUDIO_SIZE = 15 * 1024 * 1024
-
-SUPPORTED_AUDIO_TYPES = {
-    "audio/mpeg",
-    "audio/mp3",
-    "audio/mp4",
-    "audio/m4a",
-    "audio/wav",
-    "audio/x-wav",
-    "audio/webm",
-    "audio/ogg",
-    "audio/flac",
-}
 
 _background_tasks: set[asyncio.Task] = set()
 
@@ -72,7 +65,7 @@ def normalize_audio_content_type(content_type: str | None) -> str:
     if not content_type:
         return ""
 
-    return content_type.split(";", 1)[0].strip().lower()
+    return normalize_audio_type(content_type)
 
 
 async def ensure_daily_voice_available(user_id: str) -> int:
@@ -112,7 +105,7 @@ async def send_voice_message(
         )
 
     user_id = str(user_id)
-    content_type = normalize_audio_content_type(audio.content_type)
+    content_type = normalize_audio_type(audio.content_type, audio.filename)
 
     if content_type not in SUPPORTED_AUDIO_TYPES:
         raise HTTPException(
@@ -160,6 +153,7 @@ async def send_voice_message(
         for message in messages
         if message.get("role") in {"user", "assistant"}
     ]
+    session_language_state: dict[str, object] = {}
 
     usage_session_id: str | None = None
 
@@ -177,7 +171,10 @@ async def send_voice_message(
             content_type=content_type,
             conversation_history=conversation_history,
             user_id=user_id,
+            session_language_state=session_language_state,
         )
+        result["transcript"] = collapse_repeated_words(result["transcript"])
+        result["reply"] = collapse_repeated_words(result["reply"])
 
         # Persist conversation turns in the background so audio streams immediately.
         _fire_and_forget(
@@ -279,7 +276,7 @@ async def stream_voice_message(
 
     user_id = str(user_id)
     filename = audio.filename or "recording.wav"
-    content_type = normalize_audio_content_type(audio.content_type)
+    content_type = normalize_audio_type(audio.content_type, filename)
     upload_validation_started = time.perf_counter()
 
     if content_type not in SUPPORTED_AUDIO_TYPES:
@@ -341,6 +338,7 @@ async def stream_voice_message(
         if item.get("role") in {"user", "assistant"}
         and item.get("content")
     ]
+    session_language_state: dict[str, object] = {}
 
     async def event_stream():
         usage_session_id: str | None = None
@@ -361,10 +359,17 @@ async def stream_voice_message(
                 conversation_history=history,
                 user_id=user_id,
                 audio_output_format="mp3",
+                session_language_state=session_language_state,
             ):
                 event_type = event.get("type")
 
                 if event_type == "metadata":
+                    event = {
+                        **event,
+                        "transcript": collapse_repeated_words(
+                            str(event.get("transcript") or "")
+                        ),
+                    }
                     _fire_and_forget(
                         conversation_repository.add_message(
                             conversation_id=conversation_id,
@@ -376,6 +381,12 @@ async def stream_voice_message(
                     )
 
                 elif event_type == "complete":
+                    event = {
+                        **event,
+                        "reply": collapse_repeated_words(
+                            str(event.get("reply") or "")
+                        ),
+                    }
                     _fire_and_forget(
                         conversation_repository.add_message(
                             conversation_id=conversation_id,
@@ -387,18 +398,15 @@ async def stream_voice_message(
                     )
                     session_to_close = usage_session_id
                     usage_session_id = None
-
-                    async def _close_and_refresh() -> None:
-                        if session_to_close is not None:
-                            with contextlib.suppress(Exception):
-                                await conversation_repository.end_daily_voice_session(
-                                    user_id=user_id,
-                                    session_id=session_to_close,
-                                )
-
-                    _fire_and_forget(
-                        _close_and_refresh(),
-                        name="mizu-close-voice-session",
+                    if session_to_close is not None:
+                        await conversation_repository.end_daily_voice_session(
+                            user_id=user_id,
+                            session_id=session_to_close,
+                        )
+                    _, last_remaining = (
+                        await conversation_repository.get_daily_usage_status(
+                            user_id
+                        )
                     )
                     event = {
                         **event,
@@ -427,6 +435,7 @@ async def stream_voice_message(
                 json.dumps(
                     {
                         "type": "error",
+                        "status_code": exc.status_code,
                         "message": str(exc.detail),
                     },
                     separators=(",", ":"),
@@ -441,6 +450,7 @@ async def stream_voice_message(
 
             error_event = {
                 "type": "error",
+                "status_code": status.HTTP_503_SERVICE_UNAVAILABLE,
                 "message": (
                     "Mizu could not complete the voice response."
                 ),

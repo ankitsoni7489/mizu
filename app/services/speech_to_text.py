@@ -1,22 +1,25 @@
-
+import base64
+import json
 import logging
+import math
+import os
+import re
 import time
 from io import BytesIO
 from pathlib import Path
 
-from groq import AsyncGroq
+import av
+import httpx
+import numpy as np
 
 from app.core.config import settings
 
-
 logger = logging.getLogger(__name__)
 
-
-# ---------------------------------------------------------
-# CONFIGURATION
-# ---------------------------------------------------------
-
-WHISPER_MODEL = "whisper-large-v3-turbo"
+SARVAM_STT_URL = "https://api.sarvam.ai/speech-to-text"
+SILENCE_SAMPLE_RATE = 16000
+SILENCE_RMS_THRESHOLD = 24
+MIN_AUDIBLE_SAMPLES = SILENCE_SAMPLE_RATE // 10
 
 SUPPORTED_AUDIO_TYPES = {
     "audio/mpeg",
@@ -38,46 +41,43 @@ MIME_ALIASES = {
     "audio/wave": "audio/wav",
     "audio/m4a": "audio/mp4",
     "audio/x-m4a": "audio/mp4",
+    "audio/x-aac": "audio/aac",
     "video/webm": "audio/webm",
     "video/mp4": "audio/mp4",
+    "video/ogg": "audio/ogg",
 }
 
 
-# ---------------------------------------------------------
-# REUSABLE GROQ CLIENT
-# ---------------------------------------------------------
-
-_groq_client: AsyncGroq | None = None
+_sarvam_client: httpx.AsyncClient | None = None
 
 
-def get_groq_client() -> AsyncGroq:
-    """Return one reusable asynchronous Groq client."""
+def _resolve_sarvam_api_key() -> str:
+    """Resolve SARVAM_API_KEY from settings with an env fallback."""
+    key = (
+        settings.sarvam_api_key
+        or os.getenv("SARVAM_API_KEY")
+        or ""
+    ).strip().strip('"').strip("'")
+    return key
 
-    global _groq_client
 
-    if not settings.groq_api_key:
-        raise RuntimeError("Groq API key is not configured.")
-
-    if _groq_client is None:
-        _groq_client = AsyncGroq(
-            api_key=settings.groq_api_key,
+def _get_sarvam_client() -> httpx.AsyncClient:
+    global _sarvam_client
+    if _sarvam_client is None or _sarvam_client.is_closed:
+        _sarvam_client = httpx.AsyncClient(
+            timeout=httpx.Timeout(settings.sarvam_tts_timeout_seconds),
+            limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
         )
-
-        logger.info("Whisper Groq client initialized.")
-
-    return _groq_client
+    return _sarvam_client
 
 
 async def close_groq_client() -> None:
-    """Close the reusable Groq client during application shutdown."""
-
-    global _groq_client
-
-    if _groq_client is not None:
-        await _groq_client.close()
-        _groq_client = None
-
-        logger.info("Whisper Groq client closed.")
+    """Close the reusable Sarvam STT client during application shutdown."""
+    global _sarvam_client
+    if _sarvam_client is not None:
+        await _sarvam_client.aclose()
+        _sarvam_client = None
+        logger.info("Sarvam STT client closed.")
 
 
 # ---------------------------------------------------------
@@ -119,9 +119,84 @@ def normalize_audio_type(
     return mime_type
 
 
+def _has_audible_audio(audio_data: bytes) -> bool:
+    active_samples = 0
+    try:
+        with av.open(BytesIO(audio_data), mode="r") as container:
+            audio_stream = next(
+                (
+                    stream
+                    for stream in container.streams
+                    if stream.type == "audio"
+                ),
+                None,
+            )
+            if audio_stream is None:
+                return False
+
+            resampler = av.AudioResampler(
+                format="s16",
+                layout="mono",
+                rate=SILENCE_SAMPLE_RATE,
+            )
+            for frame in container.decode(audio=audio_stream.index):
+                for output_frame in resampler.resample(frame):
+                    samples = output_frame.to_ndarray().reshape(-1)
+                    if samples.size and math.sqrt(
+                        float(np.mean(np.square(samples.astype(np.float64))))
+                    ) >= SILENCE_RMS_THRESHOLD:
+                        active_samples += samples.size
+                        if active_samples >= MIN_AUDIBLE_SAMPLES:
+                            return True
+            for output_frame in resampler.resample(None):
+                samples = output_frame.to_ndarray().reshape(-1)
+                if samples.size and math.sqrt(
+                    float(np.mean(np.square(samples.astype(np.float64))))
+                ) >= SILENCE_RMS_THRESHOLD:
+                    active_samples += samples.size
+                    if active_samples >= MIN_AUDIBLE_SAMPLES:
+                        return True
+    except (av.error.FFmpegError, OSError, ValueError) as error:
+        logger.warning(
+            "Unable to check audio silence; allowing STT to inspect input. "
+            "error_type=%s",
+            type(error).__name__,
+        )
+        return True
+
+    return False
+
+
 # ---------------------------------------------------------
 # SPEECH-TO-TEXT
 # ---------------------------------------------------------
+
+def collapse_repeated_words(text: str) -> str:
+    """Remove adjacent duplicate Latin or Devanagari words."""
+    matches = list(
+        re.finditer(r"[\w\u0900-\u0963\u0966-\u097F]+", text, re.UNICODE)
+    )
+    if len(matches) < 2:
+        return text
+
+    output = []
+    cursor = 0
+    previous_word = None
+    for match in matches:
+        separator = text[cursor:match.start()]
+        word = match.group()
+        if (
+            previous_word == word.casefold()
+            and not separator.strip(" \t\r\n,;:!?")
+        ):
+            cursor = match.end()
+            continue
+        output.extend((separator, word))
+        cursor = match.end()
+        previous_word = word.casefold()
+    output.append(text[cursor:])
+    return "".join(output)
+
 
 async def transcribe_audio(
     audio_data: bytes,
@@ -129,18 +204,10 @@ async def transcribe_audio(
     content_type: str,
 ) -> str:
     """
-    Transcribe audio using Groq Whisper.
+    Transcribe audio using Sarvam's multilingual speech-to-text API.
 
-    Supports automatic language detection, including:
-    - English
-    - Hindi
-    - Hinglish and mixed-language speech
-    - Other languages supported by Whisper
-
-    No language is forced.
-
-    The reusable client maintains its HTTP connection pool
-    between transcription requests.
+    Supports automatic language detection across English, Hindi, and Hinglish
+    with configurable mode (`translit`, `codemix`, or `transcribe`).
     """
 
     started_at = time.perf_counter()
@@ -159,24 +226,62 @@ async def transcribe_audio(
             f"{normalized_type or content_type}"
         )
 
-    client = get_groq_client()
+    if not _has_audible_audio(audio_data):
+        raise ValueError("No speech could be detected in silent audio.")
 
     try:
-        audio_file = BytesIO(audio_data)
-        audio_file.name = filename
+        api_key = _resolve_sarvam_api_key()
+        if not api_key:
+            raise RuntimeError("Sarvam API key is not configured.")
 
-        transcription = await client.audio.transcriptions.create(
-            file=(
-                filename,
-                audio_file,
-                normalized_type,
-            ),
-            model=WHISPER_MODEL,
-            response_format="json",
-            temperature=0.0,
+        model = settings.sarvam_stt_model.strip()
+        mode = settings.sarvam_stt_mode
+        keyterms = [
+            term.strip()
+            for term in settings.sarvam_stt_keyterms.split(",")
+            if term.strip()
+        ]
+        client = _get_sarvam_client()
+        headers = {"api-subscription-key": api_key}
+        data = {
+            "model": model,
+            "mode": mode,
+            "language_code": "unknown",
+            "keyterms": json.dumps(keyterms, ensure_ascii=False),
+        }
+        response = await client.post(
+            SARVAM_STT_URL,
+            headers=headers,
+            data=data,
+            files={
+                "file": (
+                    filename,
+                    audio_data,
+                    normalized_type,
+                )
+            },
         )
+        if response.status_code == 415:
+            logger.info(
+                "Sarvam STT rejected multipart audio with 415; retrying base64 JSON."
+            )
+            response = await client.post(
+                SARVAM_STT_URL,
+                headers=headers,
+                json={
+                    "audio": base64.b64encode(audio_data).decode("ascii"),
+                    "audio_format": normalized_type,
+                    **data,
+                    "keyterms": keyterms,
+                },
+            )
+        response.raise_for_status()
 
-        text = (transcription.text or "").strip()
+        response_data = response.json()
+        raw_text = str(
+            response_data.get("transcript") or response_data.get("text") or ""
+        ).strip()
+        text = collapse_repeated_words(raw_text).strip()
 
         if not text:
             raise ValueError(
@@ -189,10 +294,13 @@ async def transcribe_audio(
 
         logger.info(
             "Mizu transcription completed: "
-            "model=%s duration_ms=%.2f audio_bytes=%d",
-            WHISPER_MODEL,
+            "model=%s mode=%s duration_ms=%.2f audio_bytes=%d raw_chars=%d clean_chars=%d",
+            model,
+            mode,
             elapsed_ms,
             len(audio_data),
+            len(raw_text),
+            len(text),
         )
 
         return text
@@ -200,6 +308,6 @@ async def transcribe_audio(
     except Exception:
         logger.exception(
             "Mizu transcription failed: model=%s",
-            WHISPER_MODEL,
+            settings.sarvam_stt_model,
         )
         raise

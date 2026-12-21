@@ -1,4 +1,5 @@
 import json
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -15,6 +16,15 @@ class FakeMemoryRepository:
     async def list_memories(self, user_id, skip=0, limit=50):
         records = self.records_by_user.get(user_id, [])
         return records[skip:skip + limit], len(records)
+
+
+@pytest.fixture(autouse=True)
+def reset_memory_extraction_backoff(monkeypatch):
+    monkeypatch.setattr(
+        extraction_module.memory_extraction_service,
+        "_backoff_until",
+        0.0,
+    )
 
 
 @pytest.mark.anyio
@@ -118,7 +128,11 @@ async def test_automatic_memory_save_requires_consent():
 @pytest.mark.anyio
 async def test_extraction_skips_groq_without_memory_consent(monkeypatch):
     get_client = Mock()
-    monkeypatch.setattr(extraction_module, "get_groq_client", get_client)
+    monkeypatch.setattr(
+        extraction_module,
+        "get_memory_extraction_client",
+        get_client,
+    )
     monkeypatch.setattr(
         extraction_module.memory_service,
         "has_memory_consent",
@@ -172,7 +186,7 @@ def _fake_groq_client(candidates=None, captured=None):
 async def test_extraction_skips_existing_memory_proposal(monkeypatch):
     monkeypatch.setattr(
         extraction_module,
-        "get_groq_client",
+        "get_memory_extraction_client",
         _fake_groq_client,
     )
     monkeypatch.setattr(
@@ -211,7 +225,7 @@ async def test_extraction_uses_only_two_recent_user_messages(monkeypatch):
     captured = {}
     monkeypatch.setattr(
         extraction_module,
-        "get_groq_client",
+        "get_memory_extraction_client",
         lambda: _fake_groq_client(captured=captured),
     )
     monkeypatch.setattr(
@@ -240,7 +254,10 @@ async def test_extraction_uses_only_two_recent_user_messages(monkeypatch):
     assert "Assistant text is not evidence." not in extraction_input
     assert "A recent durable fact." in extraction_input
     assert "I prefer concise explanations." in extraction_input
-    assert captured["max_completion_tokens"] == 192
+    assert captured["max_completion_tokens"] == 512
+    assert captured["model"] == extraction_module.settings.memory_extraction_model
+    assert captured["reasoning_effort"] == "none"
+    assert captured["reasoning_format"] == "hidden"
 
 
 @pytest.mark.anyio
@@ -248,7 +265,7 @@ async def test_extraction_saves_preference_without_save_command(monkeypatch):
     captured = {}
     monkeypatch.setattr(
         extraction_module,
-        "get_groq_client",
+        "get_memory_extraction_client",
         lambda: _fake_groq_client(captured=captured),
     )
     monkeypatch.setattr(
@@ -309,7 +326,7 @@ async def test_extraction_skips_disallowed_candidate_category(monkeypatch):
     }
     monkeypatch.setattr(
         extraction_module,
-        "get_groq_client",
+        "get_memory_extraction_client",
         lambda: _fake_groq_client([candidate]),
     )
     monkeypatch.setattr(
@@ -351,7 +368,7 @@ async def test_extraction_skips_punctuation_and_case_duplicate_candidates(
     ]
     monkeypatch.setattr(
         extraction_module,
-        "get_groq_client",
+        "get_memory_extraction_client",
         lambda: _fake_groq_client(candidates),
     )
     monkeypatch.setattr(
@@ -378,3 +395,73 @@ async def test_extraction_skips_punctuation_and_case_duplicate_candidates(
 
     assert result == [{"id": "memory-1"}]
     save.assert_awaited_once()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("status_code", "headers", "error_code", "minimum_backoff"),
+    [
+        (429, {"retry-after": "7200"}, None, 7200),
+        (403, {}, None, 3600),
+        (404, {}, "model_not_found", 3600),
+        (400, {}, "json_validate_failed", 300),
+    ],
+)
+async def test_provider_rejection_backs_off_background_extraction(
+    monkeypatch,
+    status_code,
+    headers,
+    error_code,
+    minimum_backoff,
+):
+    class ProviderRejection(Exception):
+        response = SimpleNamespace(headers=headers)
+
+        def __init__(self):
+            self.status_code = status_code
+            self.body = (
+                {"error": {"code": error_code}}
+                if error_code
+                else None
+            )
+
+    calls = 0
+
+    class FailingCompletions:
+        async def create(self, **_kwargs):
+            nonlocal calls
+            calls += 1
+            raise ProviderRejection()
+
+    monkeypatch.setattr(
+        extraction_module,
+        "get_memory_extraction_client",
+        lambda: SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=FailingCompletions(),
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        extraction_module.memory_service,
+        "has_memory_consent",
+        AsyncMock(return_value=True),
+    )
+
+    history = [{"role": "user", "content": "I prefer concise explanations."}]
+    first_result = await extraction_module.memory_extraction_service.extract_and_save(
+        "user-A",
+        history,
+    )
+    second_result = await extraction_module.memory_extraction_service.extract_and_save(
+        "user-A",
+        history,
+    )
+
+    assert first_result == []
+    assert second_result == []
+    assert calls == 1
+    assert (
+        extraction_module.memory_extraction_service._backoff_until
+        >= time.monotonic() + minimum_backoff - 1
+    )

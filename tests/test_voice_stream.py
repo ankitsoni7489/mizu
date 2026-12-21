@@ -34,6 +34,12 @@ def test_extract_ready_speech_waits_for_a_complete_word_boundary():
     assert remainder == "We can take one small"
 
 
+def test_split_text_for_speech_collapses_adjacent_duplicates():
+    assert voice_service.split_text_for_speech(
+        "We should should speak speak slowly."
+    ) == ["We should speak slowly."]
+
+
 @pytest.fixture
 def mock_stream_dependencies(monkeypatch):
     captured = {}
@@ -222,6 +228,108 @@ def test_explicit_language_switch_overrides_the_conversation_lock():
 
 
 @pytest.mark.parametrize(
+    ("prior_message", "filler", "expected_language"),
+    [
+        ("मैं आज काम के बाद चाय पीना चाहती हूँ।", "Okay.", "hi"),
+        ("Mujhe coffee chahiye.", "Haan.", "hinglish"),
+        ("I would like to continue in English.", "Haan.", "en"),
+    ],
+)
+def test_short_fillers_preserve_the_previous_user_language(
+    prior_message,
+    filler,
+    expected_language,
+):
+    history = [{"role": "user", "content": prior_message}]
+
+    assert (
+        voice_service.resolve_response_language(filler, history)
+        == expected_language
+    )
+
+
+def test_explicit_hinglish_switch_wins_over_hindi_history():
+    history = [{"role": "user", "content": "मुझे हिंदी में बात करनी है।"}]
+
+    assert (
+        voice_service.resolve_response_language(
+            "Please switch to Hinglish.",
+            history,
+        )
+        == "hinglish"
+    )
+
+
+def test_session_language_lock_survives_fillers_and_accepts_explicit_switches():
+    state = {}
+    history = []
+
+    assert voice_service.resolve_response_language(
+        "I feel a little tired today.",
+        history,
+        state,
+    ) == "en"
+    assert voice_service.resolve_response_language("Hmm.", history, state) == "en"
+
+    assert voice_service.resolve_response_language(
+        "Hindi mein baat karo.",
+        history,
+        state,
+    ) == "hi"
+    assert voice_service.resolve_response_language(
+        "I need a little rest.",
+        history,
+        state,
+    ) == "hi"
+    assert voice_service.resolve_response_language("Okay.", history, state) == "hi"
+
+    assert voice_service.resolve_response_language(
+        "Switch to Hinglish.",
+        history,
+        state,
+    ) == "hinglish"
+    assert voice_service.resolve_response_language(
+        "Please speak English only.",
+        history,
+        state,
+    ) == "en"
+    assert voice_service.resolve_response_language("Haan.", history, state) == "en"
+
+
+def test_explicit_language_lock_releases_after_sustained_clear_shift():
+    state = {}
+
+    assert voice_service.resolve_response_language(
+        "English only, please.",
+        session_language_state=state,
+    ) == "en"
+    assert voice_service.resolve_response_language(
+        "Mujhe aaj coffee chahiye.",
+        session_language_state=state,
+    ) == "en"
+    assert voice_service.resolve_response_language(
+        "Main kal apni dost se milungi.",
+        session_language_state=state,
+    ) == "hinglish"
+    assert state["session_language_preference"] is None
+
+
+def test_segment_dedup_collapses_words_and_trims_cross_segment_overlap():
+    collapsed = voice_service._collapse_adjacent_duplicate_words(
+        "We should should speak speak slowly."
+    )
+    assert collapsed == "We should speak slowly."
+    assert voice_service._trim_segment_overlap(
+        "We should plan the next step",
+        "the next step carefully.",
+    ) == "carefully."
+    assert voice_service._trim_segment_overlap(
+        "मैं यहाँ हूँ",
+        "यहाँ हूँ, सुन रही हूँ।",
+    ) == "सुन रही हूँ।"
+
+
+@pytest.mark.parametrize(
     ("transcript", "expected_language"),
     [
         ("\u0928\u092e\u0938\u094d\u0924\u0947", "hi"),
@@ -271,7 +379,7 @@ def test_first_turn_detects_hindi_and_hinglish(transcript, expected_language):
         (
             "I have been feeling stressed about work lately.",
             "Haan.",
-            "hinglish",
+            "en",
         ),
         (
             "Main aaj thoda pareshan hoon.",
@@ -334,6 +442,87 @@ async def test_stream_voice_turn_emits_metadata_audio_and_complete(
     assert events[-1]["audio_available"] is True
     assert events[-1]["audio_failures"] == 0
     assert events[-1]["audio_format"] == "wav"
+
+
+@pytest.mark.anyio
+async def test_stream_collapses_transcript_before_language_detection_and_history(
+    mock_stream_dependencies,
+    monkeypatch,
+):
+    async def fake_transcribe_audio(**_kwargs):
+        return "Mujhe mujhe coffee chahiye."
+
+    captured_history = []
+
+    async def fake_reply_stream(**kwargs):
+        mock_stream_dependencies["response_language"] = kwargs.get(
+            "response_language"
+        )
+        captured_history.extend(kwargs["conversation_history"])
+        yield "I hear you."
+
+    monkeypatch.setattr(
+        voice_service,
+        "transcribe_audio",
+        fake_transcribe_audio,
+    )
+    monkeypatch.setattr(
+        voice_service,
+        "generate_reply_stream",
+        fake_reply_stream,
+    )
+
+    events = [
+        event
+        async for event in voice_service.stream_voice_turn(
+            audio_data=b"fake-input-audio",
+            filename="test.wav",
+            content_type="audio/wav",
+            conversation_history=[],
+        )
+    ]
+
+    assert events[0]["transcript"] == "Mujhe coffee chahiye."
+    assert captured_history == [
+        {"role": "user", "content": "Mujhe coffee chahiye."}
+    ]
+    assert mock_stream_dependencies["response_language"] == "hinglish"
+
+
+@pytest.mark.anyio
+async def test_safety_reply_is_deduplicated_before_audio_and_completion(
+    mock_stream_dependencies,
+    monkeypatch,
+):
+    synthesized_text = []
+
+    async def capture_speech(text, language=None, output_format="wav"):
+        synthesized_text.append(text)
+        return b"fake-audio"
+
+    monkeypatch.setattr(
+        voice_service,
+        "get_safety_response",
+        lambda mode, response_language=None: "I I am here with you.",
+    )
+    monkeypatch.setattr(
+        voice_service,
+        "generate_speech",
+        capture_speech,
+    )
+
+    events = [
+        event
+        async for event in voice_service.stream_voice_turn(
+            audio_data=b"fake-input-audio",
+            filename="test.wav",
+            content_type="audio/wav",
+            conversation_history=[],
+        )
+    ]
+
+    assert synthesized_text == ["I am here with you."]
+    assert events[-1]["reply"] == "I am here with you."
 
 
 @pytest.mark.anyio
@@ -408,9 +597,9 @@ async def test_tts_segments_synthesize_ahead_but_emit_in_order(
     events = [
         event
         async for event in voice_service.stream_voice_turn(
-            audio_data=b"fake-input-audio",
-            filename="test.wav",
-            content_type="audio/wav",
+                    audio_data=b"fake-input-audio",
+                    filename="test.wav",
+                    content_type="audio/wav",
         )
     ]
     audio_events = [event for event in events if event["type"] == "audio"]
@@ -465,6 +654,75 @@ async def test_clause_audio_is_emitted_before_reply_stream_finishes(
 
 
 @pytest.mark.anyio
+async def test_tts_queue_skips_short_and_multilingual_duplicates(
+    mock_stream_dependencies,
+    monkeypatch,
+):
+    synthesized_text = []
+
+    async def repeated_reply_stream(**_kwargs):
+        yield "Hello there. "
+        yield "hello, THERE! "
+        yield "नमस्ते आप यहाँ हैं। "
+        yield "नमस्ते, आप यहाँ हैं!"
+        yield " We should plan the next step. "
+        yield " the next step carefully."
+
+    async def capture_speech(text, language=None, output_format="wav"):
+        synthesized_text.append(text)
+        return b"audio"
+
+    monkeypatch.setattr(
+        voice_service,
+        "generate_reply_stream",
+        repeated_reply_stream,
+    )
+    monkeypatch.setattr(
+        voice_service,
+        "generate_speech",
+        capture_speech,
+    )
+
+    events = [
+        event
+        async for event in voice_service.stream_voice_turn(
+        audio_data=b"fake-input-audio",
+        filename="test.wav",
+        content_type="audio/wav",
+        )
+    ]
+
+    assert synthesized_text == [
+        "Hello there.",
+        "नमस्ते आप यहाँ हैं।",
+        "We should plan the next step.",
+        "carefully.",
+    ]
+    assert [event["sequence"] for event in events if event["type"] == "audio"] == [
+        0,
+        1,
+        2,
+        3,
+    ]
+    assert events[-1]["reply"].endswith("We should plan the next step. carefully.")
+
+
+def test_tts_queue_detects_prefix_and_suffix_echoes():
+    assert voice_service._has_prefix_suffix_echo(
+        "I am here with you",
+        "here with you",
+    )
+    assert voice_service._has_prefix_suffix_echo(
+        "I am here with you",
+        "I am here with you now",
+    )
+    assert not voice_service._has_prefix_suffix_echo(
+        "I am here with you",
+        "you can tell me",
+    )
+
+
+@pytest.mark.anyio
 async def test_stream_voice_turn_preserves_reply_when_tts_fails(
     mock_stream_dependencies,
     monkeypatch,
@@ -496,7 +754,7 @@ async def test_stream_voice_turn_preserves_reply_when_tts_fails(
     assert events[-1]["type"] == "complete"
     assert events[-1]["reply"] == "Hello there. How can I help you today?"
     assert events[-1]["audio_available"] is False
-    assert events[-1]["audio_failures"] == 3
+    assert events[-1]["audio_failures"] == 2
 
 
 @pytest.mark.anyio

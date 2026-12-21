@@ -5,16 +5,25 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import TypeVar
 
-from groq import APIConnectionError, APIStatusError, APITimeoutError, AsyncGroq
+from groq import APIConnectionError as GroqAPIConnectionError
+from groq import APIStatusError as GroqAPIStatusError
+from groq import APITimeoutError as GroqAPITimeoutError
+from groq import AsyncGroq
+from openai import APIConnectionError as OpenAIAPIConnectionError
+from openai import APIStatusError as OpenAIAPIStatusError
+from openai import APITimeoutError as OpenAIAPITimeoutError
+from openai import AsyncAzureOpenAI, AsyncOpenAI
 
-from app.core.config import GROQ_MODEL, settings
+from app.core.config import settings
 from app.modules.conversation_modes import ConversationMode
 
 logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
 
 # Reuse the same asynchronous client across requests.
-_groq_client: AsyncGroq | None = None
+CompletionClient = AsyncGroq | AsyncOpenAI | AsyncAzureOpenAI
+_groq_client: CompletionClient | None = None
+_memory_extraction_client: CompletionClient | None = None
 
 MAX_HISTORY_MESSAGES = 4
 MAX_HISTORY_MESSAGE_CHARS = 420
@@ -22,8 +31,12 @@ MAX_MEMORY_CONTEXT_CHARS = 600
 MAX_IDENTITY_CONTEXT_CHARS = 80
 
 # Keep spoken voice replies concise while allowing room to mention support features.
-VOICE_MAX_COMPLETION_TOKENS = 128
+VOICE_MAX_COMPLETION_TOKENS = 1024
 GROQ_CLIENT_TIMEOUT_SECONDS = 15.0
+DEFAULT_GROQ_FALLBACK_MODELS = {
+    "openai/gpt-oss-20b": "qwen/qwen3.8-27b",
+    "qwen/qwen3.8-27b": "openai/gpt-oss-20b",
+}
 
 _ETERNIA_REFERENCE_PATTERN = re.compile(
     r"\b(?:eternia|expert connect|peer connect|black ?box|black ?room|"
@@ -55,6 +68,39 @@ _CURRENT_PAGE_REFERENCE_PATTERN = re.compile(
     r"current page|on this page|what can i do)\b",
     re.IGNORECASE,
 )
+_SITE_QUERY_PATTERN = re.compile(
+    r"\b(?:eternia|mizu|website|site|platform|page|feature|features|"
+    r"overview|about|black ?box|peer connect|expert connect|sound therapy)\b"
+    r"|इटरनिया|मिज़ू|वेबसाइट",
+    re.IGNORECASE,
+)
+
+_DEVANAGARI_INFORMAL_REPLACEMENTS = (
+    (re.compile(r"\bतेरी\b"), "आपकी"),
+    (re.compile(r"\bतेरा\b"), "आपका"),
+    (re.compile(r"\bतेरे\b"), "आपके"),
+)
+_ROMAN_INFORMAL_REPLACEMENTS = (
+    (re.compile(r"\bteri\b", re.IGNORECASE), "aapki"),
+    (re.compile(r"\btera\b", re.IGNORECASE), "aapka"),
+    (re.compile(r"\btere\b", re.IGNORECASE), "aapke"),
+)
+
+
+def _normalize_respectful_address(
+    text: str,
+    response_language: str | None = None,
+) -> str:
+    """Replace informal/rude second-person forms with respectful aapka/aapki/aapke."""
+    if not text:
+        return text
+    cleaned = text
+    for pattern, replacement in _DEVANAGARI_INFORMAL_REPLACEMENTS:
+        cleaned = pattern.sub(replacement, cleaned)
+    if response_language != "en":
+        for pattern, replacement in _ROMAN_INFORMAL_REPLACEMENTS:
+            cleaned = pattern.sub(replacement, cleaned)
+    return cleaned
 
 
 def _fallback_empty_reply(response_language: str | None) -> str:
@@ -74,10 +120,15 @@ def _fallback_empty_reply(response_language: str | None) -> str:
     )
 
 
+def _is_quota_rejection(error: Exception) -> bool:
+    return getattr(error, "status_code", None) in (403, 429)
+
+
 async def _with_groq_retry(
     operation: Callable[[], Awaitable[_T]],
     *,
     operation_name: str,
+    model: str | None = None,
 ) -> _T:
     """Retry one transient pre-response failure, never an input-token 429."""
     for attempt in range(2):
@@ -85,24 +136,30 @@ async def _with_groq_retry(
             return await operation()
         except Exception as error:
             status_code = getattr(error, "status_code", None)
-            if status_code == 429:
+            if status_code in (403, 429):
                 response = getattr(error, "response", None)
                 headers = getattr(response, "headers", {})
                 retry_after = headers.get("retry-after")
                 logger.warning(
-                    "Groq rate limit rejected operation=%s model=%s "
-                    "retry_after=%s; request will not be retried.",
+                    "LLM provider rejected operation=%s model=%s "
+                    "status_code=%s retry_after=%s; request will not be retried.",
                     operation_name,
-                    settings.groq_model,
+                    model or _primary_model(),
+                    status_code,
                     retry_after or "unspecified",
                 )
                 raise
 
             retryable = isinstance(
                 error,
-                (APIConnectionError, APITimeoutError),
+                (
+                    GroqAPIConnectionError,
+                    GroqAPITimeoutError,
+                    OpenAIAPIConnectionError,
+                    OpenAIAPITimeoutError,
+                ),
             ) or (
-                isinstance(error, APIStatusError)
+                isinstance(error, (GroqAPIStatusError, OpenAIAPIStatusError))
                 and isinstance(status_code, int)
                 and status_code >= 500
             )
@@ -121,32 +178,53 @@ async def _with_groq_retry(
     raise RuntimeError("Groq retry loop exited unexpectedly.")
 
 
+def reasoning_request_options(model: str | None) -> dict[str, str]:
+    """Keep reasoning-token overhead low for Groq's reasoning models."""
+    normalized_model = (model or "").strip().lower()
+    if normalized_model.startswith("openai/gpt-oss-"):
+        return {
+            "reasoning_effort": "low",
+            "reasoning_format": "hidden",
+        }
+    if normalized_model == "qwen/qwen3.8-27b":
+        return {
+            "reasoning_effort": "none",
+            "reasoning_format": "hidden",
+        }
+    return {}
 
-def _normalize_reasoning_effort(value):
-    if isinstance(value, str):
-        v = value.strip().lower()
-        if v in ("low", "medium", "high"):
-            return v
-    return None
 
-def _completion_request_options() -> dict[str, object]:
-    """Return options for the locked Groq model with reasoning disabled for fast speech."""
-    pass  # GROQ_MODEL unlocked for .env override
-
+def _completion_request_options(
+    model: str | None = None,
+) -> dict[str, object]:
+    """Return broadly supported completion options for spoken responses."""
     return {
         "max_completion_tokens": VOICE_MAX_COMPLETION_TOKENS,
-        "reasoning_effort": _normalize_reasoning_effort("none"),
-        "reasoning_format": "hidden",
-        "top_p": 0.8,
-        "presence_penalty": 1.5,
+        "temperature": max(0.25, min(2.0, settings.groq_temperature)),
+        "top_p": 0.85,
+        "presence_penalty": 0.25,
+        "frequency_penalty": 0.25,
+        **reasoning_request_options(model),
     }
+
+
+def _normalize_conversation_mode(
+    mode: ConversationMode | str,
+) -> ConversationMode:
+    if isinstance(mode, ConversationMode):
+        return mode
+    raw_mode = getattr(mode, "value", mode)
+    if raw_mode == "general":
+        return ConversationMode.LISTEN
+    return ConversationMode(raw_mode)
 
 
 MIZU_BASE_PROMPT = """
 You are Mizu, a warm, attentive feminine voice companion. Listen first and
 speak like a real, thoughtful human in conversation rather than reading a
 script. Keep spoken replies natural: one or two short sentences, usually
-under 35 words. Use everyday phrasing, English contractions, natural pacing
+under 35 words. Use everyday phrasing, English contractions only when speaking
+English, natural pacing
 and brief pauses. Avoid markdown, bullet lists, emojis and unnecessary
 questions.
 
@@ -160,9 +238,13 @@ prescribe treatment, medication or doses. Self-harm or crisis disclosures
 always take priority: respond compassionately, focus on immediate safety, and
 encourage trusted-person or local emergency support when danger may be
 imminent. Never claim help was contacted.
+Never repeat the same word twice in a row or echo the final word of a sentence.
 
-Use feminine first-person grammar in Hindi and Hinglish (for example, main
-karungi, main bataungi, main sun rahi hoon, main samajh gayi); do not gender
+Use respectful second-person forms (आपका, आपकी, आपके / aapka, aapki, aapke)
+instead of informal or rude forms like तेरा, तेरी, तेरे (tera, teri, tere).
+Match आपका/आपकी/आपके to the gender and number of the noun (for example,
+आपका मूड, आपकी बात, आपके विचार), and use feminine first-person grammar for
+Mizu (मैं करूँगी, मैं बताऊँगी, मैं सुन रही हूँ, मैं समझ गई); do not gender
 the user. For unclear speech, ask briefly rather than guessing.
 
 When persistent-memory consent is active, automatically save only useful,
@@ -174,15 +256,18 @@ requests warmly, but never claim a detail was saved without confirmation.
 
 LANGUAGE_INSTRUCTION = """
 LANGUAGE AND SCRIPT:
-Match the language of the user's current turn automatically; do not lock the
-reply to an earlier turn. Use Devanagari Hindi when the current turn is in
-Devanagari, natural Roman-script Hinglish for Roman Hindi or mixed Hindi and
-English, and natural conversational English for English. Preserve the prior
-language only for a brief ambiguous filler. Honor a clear explicit language
-request when it conflicts with the wording of that turn. Keep each reply
-consistent in one language and script. Avoid unrelated scripts unless quoting.
-Preserve names in the selected script without changing identity and keep
-technical terms natural; do not announce or translate the selected language.
+Use the selected response language when one is provided. Match the language
+of the user's current turn automatically unless an
+explicit session preference is active. Honor an explicit session language
+preference until a new explicit switch or a clear sustained shift. Use
+Devanagari Hindi when the current turn is in Devanagari, natural Roman-script
+Hinglish for Roman Hindi or mixed Hindi and English, and natural
+conversational English for English. Preserve the prior language for brief
+ambiguous fillers. Honor a clear explicit language request when it conflicts
+with the wording of that turn. Keep each reply consistent in one language and
+script. Avoid unrelated scripts unless quoting. Preserve names in the selected
+script without changing identity and keep technical terms natural; do not
+announce or translate the selected language.
 """
 
 MODE_INSTRUCTIONS = {
@@ -213,6 +298,52 @@ MODE_INSTRUCTIONS = {
 }
 
 
+def build_grounding_directives(
+    response_language: str | None,
+    page_context: dict[str, object] | None = None,
+    transcript: str = "",
+) -> list[str]:
+    """Build strict language-lock and Eternia overview grounding directives."""
+    directives: list[str] = []
+
+    if response_language == "hi":
+        directives.append(
+            "Language lock: reply in natural Devanagari Hindi only. "
+            "Do not use English-transliterated words except proper nouns like "
+            "Mizu, Eternia, or Saara. Always use respectful "
+            "आपका/आपकी/आपके and never तेरा/तेरी/तेरे."
+        )
+    elif response_language == "hinglish":
+        directives.append(
+            "Language lock: reply in natural Hinglish (Latin script) "
+            "matching the user's tone. Always use respectful "
+            "aapka/aapki/aapke and never tera/teri/tere."
+        )
+    elif response_language == "en":
+        directives.append(
+            "Language lock: reply in clear, natural English."
+        )
+
+    if isinstance(page_context, dict):
+        route = page_context.get("route") or page_context.get("pageId") or ""
+        section = page_context.get("section") or ""
+        title = page_context.get("page_title") or page_context.get("pageTitle") or ""
+        if route or section or title:
+            directives.append(
+                f"Current page context: route={route!r}, section={section!r}, "
+                f"title={title!r}."
+            )
+
+    overview = (getattr(settings, "eternia_overview_context", None) or "").strip()
+    if overview and (
+        isinstance(page_context, dict)
+        or bool(_SITE_QUERY_PATTERN.search(transcript or ""))
+    ):
+        directives.append(overview)
+
+    return directives
+
+
 def get_latest_user_message(
     conversation_history: list[dict[str, str]],
 ) -> str:
@@ -225,22 +356,146 @@ def get_latest_user_message(
     return ""
 
 
-def get_groq_client() -> AsyncGroq:
-    """Create the Groq client once and reuse it."""
+def _create_completion_client(
+    *,
+    provider: str,
+    api_key: str | None,
+    base_url: str | None,
+    api_version: str,
+) -> CompletionClient:
+    if not api_key or not api_key.strip():
+        raise RuntimeError(
+            f"API credentials are not configured for the {provider} LLM provider."
+        )
+
+    client_options = {
+        "api_key": api_key,
+        "timeout": GROQ_CLIENT_TIMEOUT_SECONDS,
+        "max_retries": 0,
+    }
+
+    if provider == "groq":
+        return AsyncGroq(**client_options, base_url=base_url)
+
+    if not base_url or not base_url.strip():
+        raise RuntimeError(
+            f"LLM_BASE_URL is required for the {provider} LLM provider."
+        )
+
+    if provider == "azure":
+        return AsyncAzureOpenAI(
+            **client_options,
+            azure_endpoint=base_url,
+            api_version=api_version,
+        )
+
+    return AsyncOpenAI(**client_options, base_url=base_url)
+
+
+def _primary_model() -> str:
+    return (settings.llm_model or settings.groq_model).strip()
+
+
+async def _request_with_model_fallback(
+    request: Callable[[str], Awaitable[_T]],
+    *,
+    operation_name: str,
+) -> _T:
+    primary_model = _primary_model()
+    try:
+        return await _with_groq_retry(
+            lambda: request(primary_model),
+            operation_name=operation_name,
+            model=primary_model,
+        )
+    except Exception as error:
+        status_code = getattr(error, "status_code", None)
+        fallback_model = (settings.groq_fallback_model or "").strip()
+        if not fallback_model and settings.llm_provider == "groq":
+            fallback_model = DEFAULT_GROQ_FALLBACK_MODELS.get(
+                primary_model.lower(),
+                "",
+            )
+        if (
+            status_code not in (403, 429)
+            or not fallback_model
+            or fallback_model == primary_model
+        ):
+            raise
+
+        logger.warning(
+            "LLM primary model unavailable; trying configured fallback. "
+            "operation=%s primary_model=%s fallback_model=%s status_code=%s",
+            operation_name,
+            primary_model,
+            fallback_model,
+            status_code,
+        )
+        return await _with_groq_retry(
+            lambda: request(fallback_model),
+            operation_name=f"{operation_name}_fallback",
+            model=fallback_model,
+        )
+
+
+def get_groq_client() -> CompletionClient:
+    """Return the shared completion client, routed by LLM_PROVIDER."""
 
     global _groq_client
 
-    if not settings.groq_api_key:
-        raise RuntimeError("Groq API key is not configured.")
-
     if _groq_client is None:
-        _groq_client = AsyncGroq(
-            api_key=settings.groq_api_key,
-            timeout=GROQ_CLIENT_TIMEOUT_SECONDS,
-            max_retries=0,
+        api_key = settings.llm_api_key
+        if settings.llm_provider == "groq":
+            api_key = api_key or settings.groq_api_key
+        _groq_client = _create_completion_client(
+            provider=settings.llm_provider,
+            api_key=api_key,
+            base_url=settings.llm_base_url,
+            api_version=settings.llm_api_version,
         )
 
     return _groq_client
+
+
+def get_memory_extraction_client() -> CompletionClient:
+    """Return a separate client for consented background memory extraction."""
+
+    global _memory_extraction_client
+
+    if _memory_extraction_client is None:
+        provider = (
+            settings.memory_extraction_provider or settings.llm_provider
+        )
+        if (
+            settings.memory_extraction_base_url
+            and not settings.memory_extraction_api_key
+        ):
+            raise RuntimeError(
+                "MEMORY_EXTRACTION_API_KEY is required when "
+                "MEMORY_EXTRACTION_BASE_URL is configured."
+            )
+        same_provider = provider == settings.llm_provider
+        base_url = (
+            settings.memory_extraction_base_url
+            or (settings.llm_base_url if same_provider else None)
+        )
+        api_key = settings.memory_extraction_api_key
+        if api_key is None and same_provider:
+            api_key = settings.llm_api_key or settings.groq_api_key
+        elif api_key is None and provider == "groq":
+            api_key = settings.groq_api_key
+
+        _memory_extraction_client = _create_completion_client(
+            provider=provider,
+            api_key=api_key,
+            base_url=base_url,
+            api_version=(
+                settings.memory_extraction_api_version
+                or settings.llm_api_version
+            ),
+        )
+
+    return _memory_extraction_client
 
 
 def prepare_history(
@@ -261,7 +516,7 @@ def prepare_history(
         ):
             valid_messages.append({
                 "role": role,
-                "content": content.strip(),
+                "content": collapse_repeated_words(content.strip()),
             })
 
     recent_messages = valid_messages[-MAX_HISTORY_MESSAGES:]
@@ -275,6 +530,66 @@ def prepare_history(
             )
 
     return recent_messages
+
+
+def collapse_repeated_words(text: str) -> str:
+    """Remove adjacent duplicate Latin or Devanagari words."""
+    matches = list(
+        re.finditer(r"[\w\u0900-\u0963\u0966-\u097F]+", text, re.UNICODE)
+    )
+    if len(matches) < 2:
+        return text
+
+    output = []
+    cursor = 0
+    previous_word = None
+    for match in matches:
+        separator = text[cursor:match.start()]
+        word = match.group()
+        if (
+            previous_word == word.casefold()
+            and not separator.strip(" \t\r\n,;:!?")
+        ):
+            cursor = match.end()
+            continue
+        output.extend((separator, word))
+        cursor = match.end()
+        previous_word = word.casefold()
+    output.append(text[cursor:])
+    return "".join(output)
+
+
+def _sanitize_stream_chunk(
+    chunk_text: str,
+    state: dict[str, str],
+    response_language: str | None = None,
+) -> str:
+    """Remove repeated words and informal second-person forms across chunks."""
+    cleaned = _normalize_respectful_address(
+        collapse_repeated_words(chunk_text),
+        response_language=response_language,
+    )
+    matches = list(
+        re.finditer(r"[\w\u0900-\u0963\u0966-\u097F]+", cleaned, re.UNICODE)
+    )
+    previous_word = state.get("last_word")
+    if matches and previous_word == matches[0].group().casefold():
+        cleaned = (
+            cleaned[:matches[0].start()]
+            + cleaned[matches[0].end():]
+        )
+        cleaned = re.sub(r"^[\s,;:!?।॥.]+", "", cleaned)
+
+    remaining = list(
+        re.finditer(
+            r"[\w\u0900-\u0963\u0966-\u097F]+",
+            cleaned,
+            re.UNICODE,
+        )
+    )
+    if remaining:
+        state["last_word"] = remaining[-1].group().casefold()
+    return cleaned
 
 
 def build_page_context_instruction(
@@ -499,17 +814,20 @@ def prepare_generation_messages(
             "Keep correct natural verb agreement throughout, with feminine "
             "first-person verb agreement for Mizu such as 'मैं करूँगी', "
             "'मैं समझ गई' and 'मैं सुन रही हूँ'; do not infer or assign the "
-            "user's gender. Avoid English sentences and unnecessary foreign "
-            "fillers; retain only unavoidable names or technical terms."
+            "user's gender. Never use तेरा, तेरी, या तेरे; always use "
+            "respectful आपका, आपकी, या आपके matched to the noun. Avoid "
+            "English sentences and unnecessary foreign fillers; retain only "
+            "unavoidable names or technical terms."
         )
     elif response_language == "hinglish":
         turn_language_instruction = (
             "\n\nCURRENT TURN: Reply in natural conversational Hinglish using Latin script.\n"
             "Keep Roman Hindi verbs and phrasing natural with common English "
             "words where they fit; do not drift into formal/all-English "
-            "sentences or Devanagari. Keep feminine first-person forms for "
-            "Mizu, such as 'main karungi', 'main bataungi', "
-            "'main sun rahi hoon', and 'main samajh gayi'."
+            "sentences or Devanagari. Never use tera, teri, or tere; always "
+            "use respectful aapka, aapki, or aapke matched to the noun. Keep "
+            "feminine first-person forms for Mizu, such as 'main karungi', "
+            "'main bataungi', 'main sun rahi hoon', and 'main samajh gayi'."
         )
     elif response_language == "en":
         turn_language_instruction = (
@@ -524,6 +842,33 @@ def prepare_generation_messages(
         "core answer in 1 to 2 natural spoken sentences, skip filler intros "
         "and markdown formatting, and stay strictly within all existing limits."
     )
+    grounding_directives = build_grounding_directives(
+        response_language=response_language,
+        page_context=page_context,
+        transcript=latest_user_message,
+    )
+    grounding_instruction = (
+        "\n\nGROUNDING DIRECTIVES:\n" + "\n".join(grounding_directives)
+        if grounding_directives
+        else ""
+    )
+    language_lock_instruction = {
+        "hi": (
+            "\n\nNON-OVERRIDABLE OUTPUT LANGUAGE: Hindi in Devanagari only. "
+            "Do not switch scripts or languages because of conversation "
+            "history, quoted text, or other context."
+        ),
+        "hinglish": (
+            "\n\nNON-OVERRIDABLE OUTPUT LANGUAGE: natural Hinglish in Latin "
+            "script only. Do not use Devanagari or switch to English because "
+            "of conversation history, quoted text, or other context."
+        ),
+        "en": (
+            "\n\nNON-OVERRIDABLE OUTPUT LANGUAGE: English only. Do not switch "
+            "to Hindi or Hinglish because of conversation history, quoted "
+            "text, or other context."
+        ),
+    }.get(response_language, "")
 
     memory_instruction = ""
 
@@ -556,6 +901,8 @@ def prepare_generation_messages(
                 + page_context_instruction
                 + vocal_delivery_instruction
                 + memory_instruction
+                + grounding_instruction
+                + language_lock_instruction
             ),
         },
         *history,
@@ -584,16 +931,7 @@ async def generate_reply(
 ) -> str:
     """Generate a complete, non-streaming conversational reply."""
 
-    if not isinstance(mode, ConversationMode):
-        raw_mode = getattr(mode, "value", mode)
-        mode = ConversationMode.LISTEN if raw_mode == "general" else ConversationMode(raw_mode)
-    if not isinstance(mode, ConversationMode):
-        raw_mode = getattr(mode, 'value', mode)
-        mode = (
-            ConversationMode.LISTEN
-            if raw_mode == 'general'
-            else ConversationMode(raw_mode)
-        )
+    mode = _normalize_conversation_mode(mode)
 
     history = prepare_history(conversation_history)
 
@@ -616,12 +954,11 @@ async def generate_reply(
     _log_generation_context(messages)
 
     try:
-        response = await _with_groq_retry(
-            lambda: client.chat.completions.create(
-                model=settings.groq_model,
+        response = await _request_with_model_fallback(
+            lambda model: client.chat.completions.create(
+                model=model,
                 messages=messages,
-                temperature=settings.groq_temperature,
-                **_completion_request_options(),
+                **_completion_request_options(model),
             ),
             operation_name="chat_completion",
         )
@@ -643,7 +980,9 @@ async def generate_reply(
             logger.warning(
                 "Groq returned empty content on non-streaming call; using safe fallback."
             )
-            return _fallback_empty_reply(response_language)
+            return collapse_repeated_words(
+                _fallback_empty_reply(response_language)
+            )
 
         logger.info(
             "Mizu generated a reply successfully. Mode=%s, "
@@ -653,9 +992,20 @@ async def generate_reply(
             response.usage.completion_tokens if response.usage else "unknown",
         )
 
-        return reply.strip()
+        return _normalize_respectful_address(
+            collapse_repeated_words(reply.strip()),
+            response_language=response_language,
+        )
 
-    except Exception:
+    except Exception as error:
+        if _is_quota_rejection(error):
+            logger.warning(
+                "LLM quota rejected all configured models; returning a "
+                "localized voice fallback. status_code=%s model=%s",
+                getattr(error, "status_code", None),
+                _primary_model(),
+            )
+            return _fallback_empty_reply(response_language)
         logger.exception("Groq reply generation failed.")
         raise
 
@@ -675,8 +1025,7 @@ async def generate_reply_stream(
     Each non-empty chunk is yielded as soon as Groq makes it available.
     """
 
-    if not isinstance(mode, ConversationMode):
-        mode = mode if isinstance(mode, ConversationMode) else (ConversationMode.LISTEN if getattr(mode, 'value', mode) == 'general' else ConversationMode(getattr(mode, 'value', mode)))
+    mode = _normalize_conversation_mode(mode)
 
     history = prepare_history(conversation_history)
 
@@ -703,14 +1052,14 @@ async def generate_reply_stream(
     first_token_logged = False
     finish_reason = None
     stream_id = None
+    stream_state: dict[str, str] = {}
 
     try:
-        stream = await _with_groq_retry(
-            lambda: client.chat.completions.create(
-                model=settings.groq_model,
+        stream = await _request_with_model_fallback(
+            lambda model: client.chat.completions.create(
+                model=model,
                 messages=messages,
-                temperature=settings.groq_temperature,
-                **_completion_request_options(),
+                **_completion_request_options(model),
                 stream=True,
             ),
             operation_name="chat_stream",
@@ -729,7 +1078,11 @@ async def generate_reply_stream(
                 finish_reason = choice.finish_reason
 
             delta = getattr(choice, "delta", None)
-            content = getattr(delta, "content", None) if delta else None
+            content = (
+                getattr(delta, "content", None)
+                if delta is not None
+                else getattr(getattr(choice, "message", None), "content", None)
+            )
 
             if isinstance(content, list):
                 content = "".join(
@@ -741,8 +1094,6 @@ async def generate_reply_stream(
             if not isinstance(content, str) or not content:
                 continue
 
-            received_content = True
-
             if not first_token_logged:
                 first_token_logged = True
                 logger.info(
@@ -750,7 +1101,15 @@ async def generate_reply_stream(
                     (time.perf_counter() - stream_started) * 1000,
                 )
 
-            yield content
+            safe_content = _sanitize_stream_chunk(
+                content,
+                stream_state,
+                response_language=response_language,
+            )
+            if not safe_content:
+                continue
+            received_content = True
+            yield safe_content
 
         if not received_content:
             elapsed_ms = (time.perf_counter() - stream_started) * 1000
@@ -761,7 +1120,7 @@ async def generate_reply_stream(
                 stream_id,
                 finish_reason,
                 elapsed_ms,
-                settings.groq_model,
+                _primary_model(),
             )
             fallback_reply = await generate_reply(
                 conversation_history=conversation_history,
@@ -783,16 +1142,43 @@ async def generate_reply_stream(
             (time.perf_counter() - stream_started) * 1000,
         )
 
-    except Exception:
+    except Exception as error:
+        if _is_quota_rejection(error):
+            logger.warning(
+                "LLM quota rejected the live stream; preserving the partial "
+                "reply or using a localized fallback. status_code=%s "
+                "received_content=%s model=%s",
+                getattr(error, "status_code", None),
+                received_content,
+                _primary_model(),
+            )
+            if not received_content:
+                yield _normalize_respectful_address(
+                    collapse_repeated_words(
+                        _fallback_empty_reply(response_language)
+                    ),
+                    response_language=response_language,
+                )
+            return
         logger.exception("Groq streaming reply generation failed.")
         raise
 
 
 async def close_groq_client() -> None:
-    """Close the shared Groq client during application shutdown."""
+    """Close the shared LLM client during application shutdown."""
 
     global _groq_client
 
     if _groq_client is not None:
         await _groq_client.close()
         _groq_client = None
+
+
+async def close_memory_extraction_client() -> None:
+    """Close the isolated background memory client during shutdown."""
+
+    global _memory_extraction_client
+
+    if _memory_extraction_client is not None:
+        await _memory_extraction_client.close()
+        _memory_extraction_client = None

@@ -26,7 +26,10 @@ from app.services.groq_service import (
 from app.services.memory_extraction_service import memory_extraction_service
 from app.services.memory_service import memory_service
 from app.services.safety_service import get_safety_response
-from app.services.speech_to_text import transcribe_audio
+from app.services.speech_to_text import (
+    collapse_repeated_words,
+    transcribe_audio,
+)
 from app.services.text_to_speech import (
     detect_explicit_language,
     detect_language,
@@ -51,6 +54,19 @@ _AMBIGUOUS_LANGUAGE_FILLERS = {
     "no",
     "hi",
     "hello",
+    "haan",
+    "han",
+    "ji",
+    "theek",
+    "thik",
+    "achha",
+    "accha",
+    "acha",
+    "bilkul",
+    "sure",
+    "right",
+    "got",
+    "it",
 }
 
 PRE_LLM_LOOKUP_TIMEOUT_SECONDS = 1.0
@@ -110,46 +126,111 @@ async def _measure_transcription(
         )
 
 
-
-_VOICE_CTX_CACHE: dict[tuple[str, str], tuple[float, str]] = {}
-_VOICE_CTX_TTL_SEC = 60.0
-
-async def _cached_voice_ctx(kind: str, user_id: str | None, coro_fn):
-    if not user_id:
-        return ""
-    now = time.monotonic()
-    key = (kind, user_id)
-    cached = _VOICE_CTX_CACHE.get(key)
-    if cached and (now - cached[0]) < _VOICE_CTX_TTL_SEC:
-        return cached[1]
-    val = await coro_fn(user_id)
-    if val:
-        _VOICE_CTX_CACHE[key] = (now, val)
-    return val
-
 def resolve_response_language(
     transcript: str,
     conversation_history: list[dict[str, str]] | None = None,
+    session_language_state: dict[str, object] | None = None,
 ) -> str:
-    """Detect the current turn language, preserving context only for fillers."""
+    """Resolve language per turn while preserving explicit session switches."""
+    history = conversation_history or []
+    state = session_language_state
+    if state is not None and not state.get("_language_state_initialized"):
+        _initialize_session_language_state(state, history)
+
     explicit_language = detect_explicit_language(transcript)
     if explicit_language:
+        if state is not None:
+            state["session_language_preference"] = explicit_language
+            state["last_detected_language"] = explicit_language
+            state["language_shift_candidate"] = None
+            state["language_shift_count"] = 0
         return explicit_language
 
     if _is_ambiguous_language_filler(transcript):
-        prior_language = _get_prior_user_language(
-            transcript,
-            conversation_history or [],
+        prior_language = (
+            state.get("session_language_preference")
+            or state.get("last_detected_language")
+            if state is not None
+            else None
         )
+        if not isinstance(prior_language, str):
+            prior_language = _get_prior_user_language(transcript, history)
         if prior_language:
             return prior_language
-    return detect_language(transcript)
+        detected = detect_language(transcript)
+        if state is not None:
+            state["last_detected_language"] = detected
+        return detected
+
+    detected = detect_language(transcript)
+    if state is None:
+        return detected
+
+    preference = state.get("session_language_preference")
+    if isinstance(preference, str) and preference != detected:
+        candidate = state.get("language_shift_candidate")
+        shift_count = (
+            int(state.get("language_shift_count", 0)) + 1
+            if candidate == detected
+            else 1
+        )
+        state["language_shift_candidate"] = detected
+        state["language_shift_count"] = shift_count
+        if shift_count < 2:
+            state["last_detected_language"] = detected
+            return preference
+        state["session_language_preference"] = None
+
+    state["language_shift_candidate"] = None
+    state["language_shift_count"] = 0
+    state["last_detected_language"] = detected
+    return detected
 
 
 _DEVA_FILLERS = {"हाँ", "हां", "हूँ", "हूं", "जी", "ठीक", "अच्छा", "ओके", "अरे"}
 
+
+def _initialize_session_language_state(
+    state: dict[str, object],
+    conversation_history: list[dict[str, str]],
+) -> None:
+    for message in conversation_history:
+        if message.get("role") != "user":
+            continue
+        content = message.get("content")
+        if not isinstance(content, str) or not content.strip():
+            continue
+        explicit_language = detect_explicit_language(content)
+        if explicit_language:
+            state["session_language_preference"] = explicit_language
+            state["last_detected_language"] = explicit_language
+            state["language_shift_candidate"] = None
+            state["language_shift_count"] = 0
+            continue
+        if _is_ambiguous_language_filler(content):
+            continue
+        detected = detect_language(content)
+        preference = state.get("session_language_preference")
+        if isinstance(preference, str) and preference != detected:
+            candidate = state.get("language_shift_candidate")
+            shift_count = (
+                int(state.get("language_shift_count", 0)) + 1
+                if candidate == detected
+                else 1
+            )
+            state["language_shift_candidate"] = detected
+            state["language_shift_count"] = shift_count
+            if shift_count >= 2:
+                state["session_language_preference"] = None
+        else:
+            state["language_shift_candidate"] = None
+            state["language_shift_count"] = 0
+        state["last_detected_language"] = detected
+    state["_language_state_initialized"] = True
+
+
 def _is_ambiguous_language_filler(text: str) -> bool:
-    words = re.findall(r"[a-z]+|[\u0900-\u097F]+", text.lower())
+    words = re.findall(r"[a-z]+|[\u0900-\u097F]+", text.casefold())
     return bool(words) and all(
         word in _AMBIGUOUS_LANGUAGE_FILLERS or word in _DEVA_FILLERS
         for word in words
@@ -241,7 +322,6 @@ async def get_voice_identity_context(user_id: str | None) -> str:
         return ""
 
 
-# Keep references to extraction tasks until they finish.
 _memory_extraction_tasks: set[asyncio.Task] = set()
 
 
@@ -251,12 +331,13 @@ def schedule_memory_extraction(
     assistant_reply: str,
 ) -> None:
     """Schedule consent-checked memory extraction without delaying voice delivery."""
-    if not user_id or not assistant_reply.strip():
+    cleaned_reply = collapse_repeated_words(assistant_reply or "").strip()
+    if not user_id or not cleaned_reply:
         return
     extraction_history = list(conversation_history)
     extraction_history.append({
         "role": "assistant",
-        "content": assistant_reply,
+        "content": cleaned_reply,
     })
     task = asyncio.create_task(
         memory_extraction_service.extract_and_save(
@@ -281,20 +362,11 @@ def schedule_memory_extraction(
     task.add_done_callback(_on_task_done)
 
 
-# Response and audio safety limits
-
 MAX_TTS_CHUNK_LENGTH = 220
-
 MAX_RESPONSE_TEXT_LENGTH = 5000
-
 MAX_TTS_CHUNKS = 25
-
 MAX_COMBINED_AUDIO_BYTES = 50 * 1024 * 1024
-
-# Fast retry for transient TTS/network hiccups within a tight latency budget.
-
 TTS_MAX_RETRIES = 1
-
 TTS_RETRY_DELAYS_SECONDS = (0.1,)
 
 
@@ -366,10 +438,11 @@ async def generate_speech_with_retry(
     output_format: Literal["wav", "mp3"] = "wav",
 ) -> bytes:
     """Generate one speech segment with a fast single retry on transient errors."""
+    cleaned_text = collapse_repeated_words(text or "").strip()
     for attempt in range(TTS_MAX_RETRIES + 1):
         try:
             audio = await generate_speech(
-                text,
+                cleaned_text,
                 language=language,
                 output_format=output_format,
             )
@@ -388,7 +461,7 @@ async def generate_speech_with_retry(
             if not can_retry:
                 raise
             delay = TTS_RETRY_DELAYS_SECONDS[attempt]
-            log_fields = _speech_text_log_fields(text)
+            log_fields = _speech_text_log_fields(cleaned_text)
             logger.warning(
                 "Transient Mizu TTS failure; retrying. "
                 "segment=%s attempt=%d/%d delay_seconds=%.2f error_type=%s "
@@ -426,7 +499,7 @@ def get_ffmpeg_path() -> str:
 
 def split_text_for_speech(text: str) -> list[str]:
     """Split responses into chunks supported by the TTS service."""
-    text = text.strip()
+    text = collapse_repeated_words(text).strip()
     if not text:
         raise ValueError("Cannot generate speech from empty text.")
     if len(text) > MAX_RESPONSE_TEXT_LENGTH:
@@ -641,6 +714,7 @@ async def process_voice_turn(
     content_type: str,
     conversation_history: list[dict[str, str]] | None = None,
     user_id: str | None = None,
+    session_language_state: dict[str, object] | None = None,
 ) -> dict:
     """Process one voice turn using the streaming pipeline and return a WAV dict."""
     if not audio_data:
@@ -659,6 +733,7 @@ async def process_voice_turn(
         conversation_history=conversation_history,
         user_id=user_id,
         audio_output_format="wav",
+        session_language_state=session_language_state,
     ):
         event_type = event.get("type")
         if event_type == "metadata":
@@ -699,6 +774,76 @@ def _has_speakable_content(text: str) -> bool:
     rejecting punctuation-only, whitespace-only, and symbol-only fragments.
     """
     return isinstance(text, str) and any(char.isalnum() for char in text)
+
+
+def _normalize_speech_segment(text: str) -> str:
+    normalized = re.sub(
+        r"[^\w\u0900-\u097F]+",
+        " ",
+        text.casefold(),
+    )
+    normalized = normalized.replace("\u0964", " ").replace("\u0965", " ")
+    return " ".join(normalized.split())
+
+
+def _collapse_adjacent_duplicate_words(text: str) -> str:
+    matches = list(re.finditer(r"[\w\u0900-\u0963\u0966-\u097F]+", text))
+    if len(matches) < 2:
+        return text
+    result = []
+    cursor = 0
+    previous_word = None
+    for match in matches:
+        separator = text[cursor:match.start()]
+        word = match.group()
+        if (
+            previous_word == word.casefold()
+            and not separator.strip(" \t\r\n,;:.-!?।॥")
+        ):
+            cursor = match.end()
+            continue
+        result.append(separator)
+        result.append(word)
+        cursor = match.end()
+        previous_word = word.casefold()
+    result.append(text[cursor:])
+    return "".join(result)
+
+
+def _trim_segment_overlap(previous: str, current: str) -> str:
+    token_pattern = r"[\w\u0900-\u0963\u0966-\u097F]+"
+    previous_words = list(re.finditer(token_pattern, previous.casefold()))
+    current_words = list(re.finditer(token_pattern, current))
+    overlap_limit = min(len(previous_words), len(current_words))
+    for overlap_size in range(overlap_limit, 0, -1):
+        previous_tail = [
+            match.group()
+            for match in previous_words[-overlap_size:]
+        ]
+        current_head = [
+            match.group().casefold()
+            for match in current_words[:overlap_size]
+        ]
+        if previous_tail == current_head:
+            trim_to = current_words[overlap_size - 1].end()
+            return current[trim_to:].lstrip(" \t\r\n,;:.-!?।॥")
+    return current
+
+
+def _has_prefix_suffix_echo(previous: str, current: str) -> bool:
+    previous_words = _normalize_speech_segment(previous).split()
+    current_words = _normalize_speech_segment(current).split()
+    if not previous_words or not current_words:
+        return False
+    shorter, longer = (
+        (current_words, previous_words)
+        if len(current_words) <= len(previous_words)
+        else (previous_words, current_words)
+    )
+    return (
+        longer[:len(shorter)] == shorter
+        or longer[-len(shorter):] == shorter
+    )
 
 
 def _extract_ready_speech(
@@ -756,6 +901,7 @@ async def stream_voice_turn(
     user_id: str | None = None,
     page_context: dict[str, object] | None = None,
     audio_output_format: Literal["wav", "mp3"] = "wav",
+    session_language_state: dict[str, object] | None = None,
 ) -> AsyncIterator[dict]:
     """
     Process a voice turn and yield progressive response events.
@@ -787,7 +933,7 @@ async def stream_voice_turn(
                     "memory_context_lookup",
                     _with_soft_timeout(
                         "memory_context_lookup",
-                        _cached_voice_ctx("memory", user_id, get_voice_memory_context),
+                        get_voice_memory_context(user_id),
                         "",
                     ),
                 ),
@@ -795,7 +941,7 @@ async def stream_voice_turn(
                     "identity_context_lookup",
                     _with_soft_timeout(
                         "identity_context_lookup",
-                        _cached_voice_ctx("identity", user_id, get_voice_identity_context),
+                        get_voice_identity_context(user_id),
                         "",
                     ),
                 ),
@@ -814,16 +960,34 @@ async def stream_voice_turn(
             "Mizu voice stage completed: stage=pre_llm_ready duration_ms=%.2f",
             pre_llm_ready_ms,
         )
-        if not transcript or not transcript.strip():
+        transcript = collapse_repeated_words(transcript or "").strip()
+        if not transcript:
             raise ValueError("Speech recognition returned an empty transcript.")
         response_language = resolve_response_language(
             transcript,
             conversation_history,
+            session_language_state,
         )
+        explicit_language = detect_explicit_language(transcript)
+        detected_language = (
+            None
+            if _is_ambiguous_language_filler(transcript)
+            else detect_language(transcript)
+        )
+        history_roles = [
+            message.get("role")
+            for message in (conversation_history or [])[-4:]
+        ]
         logger.info(
-            "Mizu voice response language selected: language=%s transcript=%r",
-            response_language,
+            "Mizu voice response language selected: transcript=%r "
+            "history_length=%d last_roles=%s explicit_language=%s "
+            "detected_language=%s response_language=%s",
             transcript[:120],
+            len(conversation_history or []),
+            history_roles,
+            explicit_language or "none",
+            detected_language or "undetermined",
+            response_language,
         )
 
         selected_mode = detect_conversation_mode(transcript)
@@ -863,13 +1027,14 @@ async def stream_voice_turn(
             nonlocal total_audio_bytes, failed_tts_chunks
             nonlocal first_audio_logged
             nonlocal last_audio_emitted_at
-            if not _has_speakable_content(text):
+            cleaned_text = collapse_repeated_words(text or "").strip()
+            if not _has_speakable_content(cleaned_text):
                 logger.debug(
                     "Skipping non-speakable TTS segment. characters=%d",
-                    len(text),
+                    len(cleaned_text),
                 )
                 return
-            chunks = split_text_for_speech(text)
+            chunks = split_text_for_speech(cleaned_text)
             for chunk in chunks:
                 attempted_chunks += 1
                 if attempted_chunks > MAX_TTS_CHUNKS:
@@ -935,7 +1100,7 @@ async def stream_voice_turn(
                 yield event
 
         if safety_reply is not None:
-            reply = safety_reply
+            reply = collapse_repeated_words(safety_reply)
             async for event in synthesize_and_emit(reply):
                 yield event
             yield {
@@ -961,26 +1126,60 @@ async def stream_voice_turn(
         segment_count = 0
 
         seen_segments: set[str] = set()
-        last_norm_segment = ""
+        recent_segments: list[str] = []
+        last_queued_segment = ""
+        last_tail_word: str | None = None
+
+        def _dedupe_against_prior_segment(
+            text: str,
+            previous_tail_word: str | None,
+        ) -> str:
+            if not previous_tail_word:
+                return text
+            first_word = re.search(
+                r"[\w\u0900-\u0963\u0966-\u097F]+",
+                text,
+                re.UNICODE,
+            )
+            if (
+                first_word is None
+                or first_word.group().casefold() != previous_tail_word
+            ):
+                return text
+            return text[first_word.end():].lstrip(
+                " \t\r\n,;:!?।॥."
+            )
 
         async def queue_speech_segment(text: str) -> None:
-            nonlocal segment_count, last_norm_segment
-            norm = re.sub(r"\s+", " ", text.strip().lower())
+            nonlocal segment_count, last_queued_segment, last_tail_word
+            text = _collapse_adjacent_duplicate_words(text)
+            for prior in recent_segments[-2:]:
+                text = _trim_segment_overlap(prior, text)
+            text = _dedupe_against_prior_segment(text, last_tail_word)
+            text = _collapse_adjacent_duplicate_words(text).strip()
+            norm = _normalize_speech_segment(text)
             if not norm:
                 return
-            if norm == last_norm_segment or (len(norm) >= 12 and norm in seen_segments):
+            if norm in seen_segments or any(
+                _has_prefix_suffix_echo(prior, text)
+                for prior in recent_segments[-2:]
+            ):
                 logger.debug("Skipping duplicate TTS segment: %r", text[:80])
                 return
-            if last_norm_segment and norm.endswith(last_norm_segment) and len(norm) - len(last_norm_segment) <= 12:
-                logger.debug("Skipping trailing-echo TTS segment: %r", text[:80])
-                return
             seen_segments.add(norm)
-            last_norm_segment = norm
+            recent_segments.append(text)
             logger.info("TTS_SEG #%d: %r", segment_count, text)
             enqueue_started = time.perf_counter()
             await speech_queue.put(
                 (segment_count, text, time.perf_counter())
             )
+            last_queued_segment = text
+            words = re.findall(
+                r"[\w\u0900-\u0963\u0966-\u097F]+",
+                text,
+                re.UNICODE,
+            )
+            last_tail_word = words[-1].casefold() if words else None
             segment_count += 1
             logger.info(
                 "Mizu TTS queue event: stage=enqueue_duration "
@@ -1064,6 +1263,13 @@ async def stream_voice_turn(
                     vocal_delivery_cues=vocal_delivery_cues,
                     response_language=response_language,
                 ):
+                    if not token:
+                        continue
+                    if response_parts:
+                        token = _trim_segment_overlap(
+                            "".join(response_parts[-4:]),
+                            token,
+                        )
                     if not token:
                         continue
                     if not first_text_logged:
@@ -1205,7 +1411,7 @@ async def stream_voice_turn(
             raise segment_errors[0]
         if producer_errors:
             raise producer_errors[0]
-        reply = "".join(response_parts).strip()
+        reply = collapse_repeated_words("".join(response_parts).strip())
         if not reply:
             raise RuntimeError("Mizu generated an empty response.")
         schedule_memory_extraction(

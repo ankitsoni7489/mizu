@@ -1,6 +1,10 @@
 
+import json
 from unittest.mock import AsyncMock
+from urllib.parse import unquote
 
+import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from app.api.dependencies.auth import get_current_user
@@ -12,6 +16,15 @@ MAX_AUDIO_SIZE = settings.max_audio_size_bytes
 MAX_REQUEST_SIZE = MAX_AUDIO_SIZE + 1024 * 1024
 
 TEST_AUDIO_LIMIT = 1024
+
+
+def test_audio_mime_aliases_match_shared_stt_types() -> None:
+    assert voice.normalize_audio_content_type("video/webm;codecs=opus") == (
+        "audio/webm"
+    )
+    assert voice.normalize_audio_content_type("video/mp4") == "audio/mp4"
+    assert voice.normalize_audio_content_type("audio/aac") == "audio/aac"
+    assert "audio/aac" in voice.SUPPORTED_AUDIO_TYPES
 
 
 async def mock_authenticated_user() -> dict:
@@ -90,8 +103,8 @@ def test_audio_at_configured_test_limit_is_accepted(monkeypatch) -> None:
             voice,
             "process_voice_turn",
             AsyncMock(return_value={
-                "transcript": "Test audio",
-                "reply": "Hello",
+                "transcript": "Test Test audio",
+                "reply": "Hello Hello",
                 "mode": "PRACTICAL_SUPPORT",
                 "audio": b"fake-wav-audio",
             }),
@@ -112,6 +125,8 @@ def test_audio_at_configured_test_limit_is_accepted(monkeypatch) -> None:
 
         assert response.status_code == 200
         assert response.headers["content-type"] == "audio/wav"
+        assert unquote(response.headers["x-transcript"]) == "Test audio"
+        assert unquote(response.headers["x-mizu-reply"]) == "Hello"
 
     finally:
         clear_authentication_override()
@@ -153,6 +168,59 @@ def test_daily_voice_limit_rejects_rest_upload(monkeypatch) -> None:
         assert response.status_code == 403
         assert "Come back tomorrow" in response.json()["detail"]
         start_usage.assert_not_awaited()
+    finally:
+        clear_authentication_override()
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected_status"),
+    [
+        (HTTPException(status_code=403, detail="Daily limit reached."), 403),
+        (RuntimeError("upstream unavailable"), 503),
+    ],
+)
+def test_stream_error_ndjson_preserves_status_code(
+    monkeypatch,
+    failure,
+    expected_status,
+) -> None:
+    override_authentication()
+
+    async def failing_stream(**_kwargs):
+        raise failure
+        yield
+
+    try:
+        monkeypatch.setattr(
+            voice.conversation_repository,
+            "get_messages",
+            AsyncMock(return_value=([], 0)),
+        )
+        monkeypatch.setattr(
+            voice.conversation_repository,
+            "get_daily_usage_status",
+            AsyncMock(return_value=(False, 14400)),
+        )
+        monkeypatch.setattr(
+            voice.conversation_repository,
+            "start_daily_voice_session",
+            AsyncMock(return_value="test-usage-session"),
+        )
+        monkeypatch.setattr(
+            voice.conversation_repository,
+            "end_daily_voice_session",
+            AsyncMock(),
+        )
+        monkeypatch.setattr(voice, "stream_voice_turn", failing_stream)
+
+        response = TestClient(app).post(
+            "/api/v1/voice/test-conversation/stream",
+            files={"audio": ("recording.wav", b"fake-audio", "audio/wav")},
+        )
+
+        event = json.loads(response.text.strip())
+        assert event["type"] == "error"
+        assert event["status_code"] == expected_status
     finally:
         clear_authentication_override()
 

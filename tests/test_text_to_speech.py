@@ -1,7 +1,11 @@
 import asyncio
+import base64
 import io
+import json
 import wave
+from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 from app.services import text_to_speech
@@ -10,6 +14,8 @@ from app.services.text_to_speech import prepare_speech_text, validate_wav
 
 @pytest.fixture(autouse=True)
 def disable_cartesia_for_unit_tests(monkeypatch):
+    monkeypatch.delenv("TTS_PROVIDER", raising=False)
+    monkeypatch.setattr(text_to_speech.settings, "tts_provider", "cartesia")
     monkeypatch.setattr(text_to_speech.settings, "cartesia_api_key", None)
     monkeypatch.setattr(
         text_to_speech.settings,
@@ -417,6 +423,12 @@ def test_detect_language_recognizes_long_mixed_hinglish_turns():
         "I have been thinking about it all afternoon and mujhe lagta "
         "a small change might help."
     ) == "hinglish"
+    assert text_to_speech.detect_language(
+        "मुझे aaj bahut stress ho raha hai."
+    ) == "hinglish"
+    assert text_to_speech.detect_language(
+        "मुझे आज काम के बाद चाय पीनी है।"
+    ) == "hi"
 
 
 def test_explicit_language_switches_are_recognized_across_supported_languages():
@@ -448,3 +460,95 @@ def test_prepare_speech_text_preserves_devanagari_and_removes_emoji():
 def test_prepare_speech_text_rejects_non_speakable_fragments():
     with pytest.raises(ValueError, match="no speakable characters"):
         prepare_speech_text("👋 ✨")
+
+
+def test_prepare_speech_text_collapses_adjacent_repeated_words():
+    assert prepare_speech_text("Hello hello, नमस्ते नमस्ते!") == (
+        "Hello, नमस्ते!"
+    )
+
+
+@pytest.mark.anyio
+async def test_sarvam_tts_uses_language_voice_and_decodes_audio(monkeypatch):
+    request_payload = {}
+    audio = b"fake-mp3-audio"
+
+    async def handler(request):
+        request_payload.update(json.loads(request.content))
+        assert request.headers["api-subscription-key"] == "test-key"
+        return httpx.Response(
+            200,
+            json={"audios": [base64.b64encode(audio).decode("ascii")]},
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(text_to_speech, "_sarvam_tts_client", client)
+    monkeypatch.setattr(text_to_speech.settings, "sarvam_api_key", "test-key")
+    monkeypatch.setattr(
+        text_to_speech.settings,
+        "sarvam_tts_model",
+        "bulbul:v4-flash",
+    )
+    monkeypatch.setattr(text_to_speech.settings, "tts_provider", "sarvam")
+
+    result = await text_to_speech.generate_speech(
+        "Hello hello there.",
+        language="en",
+        output_format="mp3",
+    )
+
+    assert result == audio
+    assert request_payload["model"] == "bulbul:v4-flash"
+    assert request_payload["speaker"] == "simran_en_customer"
+    assert request_payload["language_code"] == "en-IN"
+    assert request_payload["speech_sample_rate"] == 24000
+    assert request_payload["text"] == "Hello there."
+
+
+@pytest.mark.anyio
+async def test_sarvam_tts_uses_hindi_speaker_for_hindi_and_hinglish(monkeypatch):
+    request_payload = {}
+
+    async def handler(request):
+        request_payload.update(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={"audios": [base64.b64encode(b"mp3").decode("ascii")]},
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(text_to_speech, "_sarvam_tts_client", client)
+    monkeypatch.setattr(text_to_speech.settings, "sarvam_api_key", "test-key")
+
+    await text_to_speech.generate_sarvam_speech(
+        "नमस्ते",
+        language="hi",
+        output_format="mp3",
+    )
+
+    assert request_payload["speaker"] == "simran_hi_conversation"
+    assert request_payload["language_code"] == "hi-IN"
+
+
+@pytest.mark.anyio
+async def test_sarvam_tts_falls_back_to_edge_when_cartesia_is_unconfigured(
+    monkeypatch,
+):
+    monkeypatch.setattr(text_to_speech.settings, "tts_provider", "sarvam")
+    monkeypatch.setattr(text_to_speech.settings, "sarvam_api_key", "test-key")
+    monkeypatch.setattr(text_to_speech.settings, "cartesia_api_key", None)
+    monkeypatch.setattr(
+        text_to_speech,
+        "generate_sarvam_speech",
+        AsyncMock(side_effect=RuntimeError("Sarvam unavailable")),
+    )
+    edge = AsyncMock(return_value=b"edge-audio")
+    monkeypatch.setattr(text_to_speech, "generate_edge_speech", edge)
+
+    result = await text_to_speech.generate_speech(
+        "Hello there.",
+        language="en",
+    )
+
+    assert result == b"edge-audio"
+    edge.assert_awaited_once()

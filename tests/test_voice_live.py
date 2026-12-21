@@ -1,4 +1,5 @@
 
+import base64
 import json
 import logging
 import ssl
@@ -461,36 +462,49 @@ def test_live_websocket_passes_authenticated_user_id_to_voice_processing(
 
             ws.send_json({
                 "type": "start_audio",
+                "turn_id": 7,
                 "filename": "recording.wav",
                 "content_type": "audio/wav",
             })
 
-            assert ws.receive_json()["type"] == "audio_started"
+            assert ws.receive_json() == {
+                "type": "audio_started",
+                "turn_id": 7,
+            }
 
             ws.send_bytes(b"fake-audio-data")
-            ws.send_json({"type": "end_audio"})
+            ws.send_json({"type": "end_audio", "turn_id": 7})
 
-            assert ws.receive_json()["type"] == "processing"
+            assert ws.receive_json() == {
+                "type": "processing",
+                "turn_id": 7,
+            }
             transcript = ws.receive_json()
             assert transcript["type"] == "transcript"
+            assert transcript["turn_id"] == 7
             assert transcript["vocal_cue"] == {
                 "cue": "elevated_variation",
                 "confidence": "moderate",
             }
 
             # The WebSocket sends each audio segment before the final reply.
-            audio = ws.receive_bytes()
-            assert audio == b"fake-wav-audio"
+            audio = ws.receive_json()
+            assert audio["type"] == "audio"
+            assert audio["turn_id"] == 7
+            assert base64.b64decode(audio["audio"]) == b"fake-wav-audio"
 
             response = ws.receive_json()
             assert response["type"] == "response"
             assert response["text"] == "Hello! How can I help?"
             assert response["mode"] == "general"
+            assert response["turn_id"] == 7
             assert response["audio_format"] == "mp3"
             assert response["audio_available"] is True
             assert response["audio_failures"] == 0
 
-            assert ws.receive_json()["type"] == "turn_complete"
+            turn_complete = ws.receive_json()
+            assert turn_complete["type"] == "turn_complete"
+            assert turn_complete["turn_id"] == 7
 
     get_messages.assert_awaited_once()
     stream_turn.assert_called_once()
