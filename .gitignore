@@ -56,3 +56,4 @@ dist/
 .env
 
 .env
+tmp_sciencedirect/
