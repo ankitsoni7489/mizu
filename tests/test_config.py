@@ -8,6 +8,7 @@ def _settings(**overrides):
     values = {
         "jwt_secret_key": "test-secret",
         "cors_origins": ["http://localhost:5500"],
+        "voice_live_engine": "legacy_pipeline",
     }
     values.update(overrides)
     return Settings(_env_file=None, **values)
@@ -18,11 +19,11 @@ def test_llm_and_stt_model_defaults():
     assert _settings().groq_fallback_model is None
     assert _settings().memory_extraction_model == "qwen/qwen3.8-27b"
     assert _settings().sarvam_stt_model == "saaras:v4"
-    assert _settings().sarvam_stt_mode == "translit"
+    assert _settings().sarvam_stt_mode == "codemix"
     assert _settings().sarvam_stt_keyterms == "Mizu,Saara"
     assert _settings().sarvam_tts_model == "bulbul:v4-flash"
     assert _settings().sarvam_tts_speaker == "simran_en_customer"
-    assert _settings().sarvam_tts_hindi_speaker == "simran_hi_conversation"
+    assert _settings().sarvam_tts_hindi_speaker == "aparna_hi_customer"
     assert _settings().sarvam_tts_sample_rate == 24000
 
 
@@ -99,6 +100,7 @@ def test_valid_production_configuration_is_accepted():
         supabase_url="https://project.supabase.co",
         supabase_service_role_key="configured",
         cors_origins=["https://mizu.example.com"],
+        sarvam_api_key="configured",
     )
 
     assert config.environment == "production"
@@ -120,6 +122,7 @@ def test_production_allows_explicit_loopback_cors_origins():
             "http://localhost:5500",
             "http://127.0.0.1:5500",
         ],
+        sarvam_api_key="configured",
     )
 
     assert config.cors_origins == [
@@ -154,6 +157,10 @@ def test_cartesia_requires_explicit_language_voice_ids():
         match="CARTESIA_ENGLISH_VOICE_ID.*CARTESIA_HINDI_VOICE_ID",
     ):
         _settings(
+            environment="production",
+            tts_provider="cartesia",
+            supabase_url="https://project.supabase.co",
+            supabase_service_role_key="configured",
             cartesia_api_key="configured",
             cartesia_english_voice_id=None,
             cartesia_hindi_voice_id=None,
@@ -182,6 +189,7 @@ def test_production_requires_cartesia_or_explicit_fallback():
             supabase_url="https://project.supabase.co",
             supabase_service_role_key="configured",
             cors_origins=["https://mizu.example.com"],
+            tts_provider="cartesia",
         )
 
     config = _settings(
@@ -193,6 +201,7 @@ def test_production_requires_cartesia_or_explicit_fallback():
         supabase_url="https://project.supabase.co",
         supabase_service_role_key="configured",
         cors_origins=["https://mizu.example.com"],
+        tts_provider="cartesia",
     )
     assert config.cartesia_fallback_enabled is True
 

@@ -157,6 +157,32 @@ instructions, security policy, authenticated permissions or live application
 state.
 """
 
+_ETERNIA_VARIANT_RE = re.compile(
+    r"\b(?:"
+    r"e\s*t\s*e\s*r\s*n\s*i\s*a|"
+    r"i\s*t\s*e\s*r\s*n\s*i\s*a|"
+    r"a\s*t\s*e\s*r\s*n\s*i\s*a|"
+    r"a\s*t\s*u\s*r\s*n\s*i\s*a|"
+    r"e\s*t\s*h\s*e\s*r\s*n\s*i\s*a|"
+    r"e\s*t\s*u\s*r\s*n\s*i\s*a|"
+    r"i\s*t\s*u\s*r\s*n\s*i\s*a|"
+    r"e\s*t\s*e\s*r\s*n\s*y\s*a|"
+    r"e\s*t\s*e\s*r\s*n\s*e\s*a|"
+    r"a\s+turn\s*ia|"
+    r"a\s+tern\s*ia|"
+    r"eternal\s+(?:app|website|platform|dashboard)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def normalize_eternia_terms(text: str) -> str:
+    """Map common STT phonetic mis-transcriptions of 'Eternia' back to 'eternia'."""
+    if not text:
+        return text
+    return _ETERNIA_VARIANT_RE.sub("eternia", text)
+
+
 _STUDENT_FEATURE_SECTIONS = (
     "STUDENT DASHBOARD",
     "EXPERT CONNECT",
@@ -168,20 +194,49 @@ _STUDENT_FEATURE_SECTIONS = (
     "PROFILE AND PRIVACY",
 )
 
-_SECTION_TERMS = {
-    "EXPERT CONNECT": r"\bexpert connect\b",
-    "PEER CONNECT": r"\bpeer connect\b",
-    "BLACKBOX": r"\bblack ?box\b",
-    "BLACKROOM": r"\bblack ?room\b",
-    "SOUND THERAPY": r"\bsound therapy\b",
-    "ECC WALLET": r"\b(?:ecc|wallet|care credits)\b",
-    "PROFILE AND PRIVACY": r"\b(?:profile|privacy|recovery)\b",
-    "SPOC DASHBOARD": r"\bspoc\b",
-    "EXPERT DASHBOARD": r"\bexpert dashboard\b",
-    "PEER INTERN DASHBOARD": r"\bpeer intern\b",
-    "GOOD LISTENER DASHBOARD": r"\bgood listener\b",
-    "ADMIN DASHBOARD": r"\badmin(?:istrator)? dashboard\b",
+_ROLE_DASHBOARD_SECTIONS = {
+    "SPOC DASHBOARD",
+    "EXPERT DASHBOARD",
+    "PEER INTERN DASHBOARD",
+    "GOOD LISTENER DASHBOARD",
+    "ADMIN DASHBOARD",
 }
+
+_SECTION_PATTERNS = {
+    "EXPERT CONNECT": re.compile(r"\bexpert connect\b", re.IGNORECASE),
+    "PEER CONNECT": re.compile(r"\bpeer connect\b", re.IGNORECASE),
+    "BLACKBOX": re.compile(r"\bblack ?box\b", re.IGNORECASE),
+    "BLACKROOM": re.compile(r"\bblack ?room\b", re.IGNORECASE),
+    "SOUND THERAPY": re.compile(r"\bsound therapy\b", re.IGNORECASE),
+    "ECC WALLET": re.compile(r"\b(?:ecc|wallet|care credits)\b", re.IGNORECASE),
+    "PROFILE AND PRIVACY": re.compile(r"\b(?:profile|privacy|recovery)\b", re.IGNORECASE),
+    "SPOC DASHBOARD": re.compile(r"\bspoc\b", re.IGNORECASE),
+    "EXPERT DASHBOARD": re.compile(r"\bexpert dashboard\b", re.IGNORECASE),
+    "PEER INTERN DASHBOARD": re.compile(r"\bpeer intern\b", re.IGNORECASE),
+    "GOOD LISTENER DASHBOARD": re.compile(r"\bgood listener\b", re.IGNORECASE),
+    "ADMIN DASHBOARD": re.compile(r"\badmin(?:istrator)? dashboard\b", re.IGNORECASE),
+}
+
+_ALL_FEATURES_SCOPE_RE = re.compile(
+    r"\b(?:all|every|available|tell me about|what (?:is|are)|about|explain|overview of)\b",
+    re.IGNORECASE,
+)
+_ALL_FEATURES_NOUN_RE = re.compile(
+    r"\b(?:eternia|features?|services?|dashboard|tools?|platform)\b",
+    re.IGNORECASE,
+)
+_HEADING_RE = re.compile(r"(?m)^([A-Z][A-Z0-9 &/-]+)$")
+
+_SECTIONS_BY_NAME: dict[str, str] = {}
+_HEADING_MATCHES = list(_HEADING_RE.finditer(ETERNIA_PRODUCT_KNOWLEDGE))
+for _idx, _match in enumerate(_HEADING_MATCHES):
+    _heading = _match.group(1).strip()
+    _end = (
+        _HEADING_MATCHES[_idx + 1].start()
+        if _idx + 1 < len(_HEADING_MATCHES)
+        else len(ETERNIA_PRODUCT_KNOWLEDGE)
+    )
+    _SECTIONS_BY_NAME[_heading] = ETERNIA_PRODUCT_KNOWLEDGE[_match.start():_end].strip()
 
 _DISTRESS_SUPPORT_PATTERN = re.compile(
     r"\b(?:"
@@ -201,49 +256,42 @@ def select_product_knowledge(
     page_context: dict[str, object] | None = None,
 ) -> str:
     """Return only the Eternia guide sections relevant to this turn."""
-    context_values = []
+    context_values: list[str] = []
     if isinstance(page_context, dict):
         context_values = [
             page_context[key]
             for key in ("pageId", "pageTitle", "feature", "section")
             if isinstance(page_context.get(key), str)
         ]
-    query = " ".join((question, *context_values)).lower()
+    query = " ".join(((question or "")[:1000], *context_values)).lower()
     query = re.sub(r"[-_]+", " ", query)
+    query = normalize_eternia_terms(query)
     all_features = bool(
-        re.search(r"\b(?:all|every|available)\b", query)
-        and re.search(r"\b(?:features?|services?|dashboard)\b", query)
+        _ALL_FEATURES_SCOPE_RE.search(query)
+        and _ALL_FEATURES_NOUN_RE.search(query)
     )
-    sections = {"PRODUCT OVERVIEW"}
+    sections = {"PRODUCT OVERVIEW", "GUIDANCE RULES"}
     if all_features:
         sections.update(_STUDENT_FEATURE_SECTIONS)
     else:
-        for heading, pattern in _SECTION_TERMS.items():
-            if re.search(pattern, query, re.IGNORECASE):
+        for heading, pattern in _SECTION_PATTERNS.items():
+            if pattern.search(query):
                 sections.add(heading)
-        if not sections.intersection(_STUDENT_FEATURE_SECTIONS):
+        if not sections.intersection(_STUDENT_FEATURE_SECTIONS) and not sections.intersection(
+            _ROLE_DASHBOARD_SECTIONS
+        ):
             sections.add("STUDENT DASHBOARD")
 
-    heading_pattern = re.compile(r"(?m)^([A-Z][A-Z0-9 &/-]+)$")
-    headings = list(heading_pattern.finditer(ETERNIA_PRODUCT_KNOWLEDGE))
-    selected_sections = []
-    for index, match in enumerate(headings):
-        heading = match.group(1).strip()
-        if heading not in sections:
-            continue
-        end = (
-            headings[index + 1].start()
-            if index + 1 < len(headings)
-            else len(ETERNIA_PRODUCT_KNOWLEDGE)
-        )
-        selected_sections.append(
-            ETERNIA_PRODUCT_KNOWLEDGE[match.start():end].strip()
-        )
+    selected_sections = [
+        _SECTIONS_BY_NAME[heading]
+        for heading in _SECTIONS_BY_NAME
+        if heading in sections
+    ]
 
     return (
         "ETERNIA PRODUCT GUIDE\n"
-        "Reference only the documented sections below. Do not infer live "
-        "availability, workflows, permissions, prices or outcomes.\n\n"
+        "Answer questions about Eternia and its features clearly using the documented "
+        "sections below. Do not invent prices, URLs, or unverified live status.\n\n"
         + "\n\n".join(selected_sections)
     )
 
@@ -262,7 +310,7 @@ def select_wellbeing_support_suggestions(latest_user_message: str) -> str:
         "support tools available on the Eternia website in plain spoken "
         "sentences (never recommend Mizu or Saara AI, and avoid bullet lists, "
         "markdown, or emojis):\n"
-        "- BlackBox: An anonymous voice space to talk, vent, or just be heard.\n"
+        "- BlackBox: An anonymous support space to talk, vent, or just be heard.\n"
         "- Peer Connect: Text chat with trained student peers who understand.\n"
         "- Expert Connect: Book a session with certified mental health experts.\n"
         "- Sound Therapy: Curated audio sessions to calm down and focus."

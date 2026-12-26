@@ -1,6 +1,7 @@
 from functools import lru_cache
+import json
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from pydantic import Field, field_validator, model_validator
@@ -32,6 +33,17 @@ class Settings(BaseSettings):
     app_version: str = "0.1.0"
     environment: str = "development"
     eternia_overview_context: str = ETERNIA_OVERVIEW_CONTEXT
+
+    # Live voice routing (Option A: Gemini Live relay for /voice/live)
+    voice_live_engine: Literal["gemini_live", "legacy_pipeline"] = "gemini_live"
+    gemini_api_key: str | None = None
+    gemini_live_model: str = "gemini-live-1"
+    gemini_live_api_version: str = "v1beta"
+    gemini_live_voice_name: str = "Aoede"
+    gemini_live_input_sample_rate: int = Field(default=16000, ge=8000, le=48000)
+    gemini_live_output_sample_rate: int = Field(default=24000, ge=8000, le=48000)
+    gemini_live_idle_ping_seconds: float = Field(default=45.0, ge=5.0, le=110.0)
+    gemini_live_session_max_seconds: float = Field(default=900.0, ge=30.0, le=3600.0)
 
     # Audio upload limits
     max_audio_size_bytes: int = Field(
@@ -71,7 +83,7 @@ class Settings(BaseSettings):
     memory_extraction_model: str = "qwen/qwen3.8-27b"
     memory_extraction_api_version: str | None = None
 
-    # Text to speech
+    # Text to speech (legacy HTTP / fallback routes)
     tts_provider: Literal["edge", "cartesia", "sarvam"] = "sarvam"
     cartesia_api_key: str | None = None
     cartesia_model: str = "sonic-3.6"
@@ -113,13 +125,34 @@ class Settings(BaseSettings):
     )
     eternia_bridge_secret: str | None = None
 
-    @field_validator("sarvam_tts_dict_id")
+    @field_validator(
+        "sarvam_tts_dict_id",
+        "gemini_api_key",
+        "sarvam_api_key",
+        "cartesia_api_key",
+        "groq_api_key",
+    )
     @classmethod
-    def normalize_sarvam_dict_id(cls, value: str | None) -> str | None:
+    def normalize_optional_string(cls, value: str | None) -> str | None:
         if value is None:
             return None
-        cleaned = value.strip()
+        cleaned = value.strip().strip('"').strip("'")
         return cleaned or None
+
+    @field_validator("cors_origins", mode="before")
+    @classmethod
+    def parse_cors_origins_before(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            raw = value.strip()
+            if not raw:
+                return []
+            if raw.startswith("["):
+                try:
+                    return json.loads(raw)
+                except json.JSONDecodeError as exc:
+                    raise ValueError("CORS_ORIGINS must be valid JSON or a comma-separated list.") from exc
+            return [item.strip() for item in raw.split(",") if item.strip()]
+        return value
 
     @field_validator("cors_origins")
     @classmethod
@@ -171,6 +204,11 @@ class Settings(BaseSettings):
             self.cartesia_hindi_voice_id and self.cartesia_hindi_voice_id.strip()
         )
 
+        if not self.gemini_live_model.strip():
+            errors.append("GEMINI_LIVE_MODEL must not be empty")
+        if not self.gemini_live_voice_name.strip():
+            errors.append("GEMINI_LIVE_VOICE_NAME must not be empty")
+
         if self.tts_provider == "cartesia" and has_cartesia_key:
             if not self.cartesia_model.strip():
                 errors.append("CARTESIA_MODEL must not be empty")
@@ -206,22 +244,31 @@ class Settings(BaseSettings):
 
         if len(self.jwt_secret_key.strip()) < 32:
             errors.append("JWT_SECRET_KEY must be at least 32 characters")
-        if not self.groq_api_key or not self.groq_api_key.strip():
+
+        if self.voice_live_engine == "gemini_live":
+            if not self.gemini_api_key:
+                errors.append(
+                    "GEMINI_API_KEY is required when VOICE_LIVE_ENGINE=gemini_live"
+                )
+        elif not self.groq_api_key or not self.groq_api_key.strip():
             errors.append("GROQ_API_KEY is required")
 
-        if (
-            self.tts_provider == "cartesia"
-            and not has_cartesia_key
-            and not self.cartesia_fallback_enabled
-        ):
-            errors.append(
-                "CARTESIA_API_KEY is required when TTS_PROVIDER=cartesia unless the Edge TTS fallback is explicitly enabled"
-            )
-        if self.tts_provider == "sarvam":
-            if not self.sarvam_api_key or not self.sarvam_api_key.strip():
-                errors.append("SARVAM_API_KEY is required when TTS_PROVIDER=sarvam")
-            if not self.sarvam_tts_model.strip():
-                errors.append("SARVAM_TTS_MODEL must not be empty")
+        if self.voice_live_engine == "legacy_pipeline":
+            if (
+                self.tts_provider == "cartesia"
+                and not has_cartesia_key
+                and not self.cartesia_fallback_enabled
+            ):
+                errors.append(
+                    "CARTESIA_API_KEY is required when TTS_PROVIDER=cartesia unless the Edge TTS fallback is explicitly enabled"
+                )
+            if self.tts_provider == "sarvam":
+                if not self.sarvam_api_key or not self.sarvam_api_key.strip():
+                    errors.append("SARVAM_API_KEY is required when TTS_PROVIDER=sarvam")
+                if not self.sarvam_tts_model.strip():
+                    errors.append("SARVAM_TTS_MODEL must not be empty")
+                if not (self.sarvam_tts_speaker or "").strip():
+                    errors.append("SARVAM_TTS_SPEAKER must not be empty")
 
         if self.database_provider == "supabase":
             if not self.supabase_url or not self.supabase_url.strip():

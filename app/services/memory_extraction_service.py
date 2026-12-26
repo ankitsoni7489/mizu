@@ -1,4 +1,3 @@
-
 import json
 import logging
 import re
@@ -51,7 +50,7 @@ class MemoryExtractionService:
     @staticmethod
     def _retry_after_seconds(error: Exception) -> float | None:
         response = getattr(error, "response", None)
-        headers = getattr(response, "headers", {})
+        headers = getattr(response, "headers", {}) or {}
         retry_after = headers.get("retry-after")
         if not retry_after:
             return None
@@ -123,14 +122,12 @@ class MemoryExtractionService:
         if not raw:
             raise ValueError("Groq returned an empty extraction response.")
 
-        # Remove Markdown code fences if present.
         raw = re.sub(r"^```(?:json)?\s*", "", raw, flags=re.IGNORECASE)
         raw = re.sub(r"\s*```$", "", raw)
 
         try:
             data = json.loads(raw)
         except json.JSONDecodeError:
-            # Attempt to isolate a complete JSON object.
             start = raw.find("{")
             end = raw.rfind("}")
 
@@ -153,34 +150,27 @@ class MemoryExtractionService:
     ) -> list[dict[str, Any]]:
         if not user_id:
             return []
-        if time.monotonic() < self._backoff_until:
+        now = time.monotonic()
+        if now < self._backoff_until:
             logger.info(
                 "Skipping background memory extraction during provider "
                 "backoff. remaining_seconds=%.0f",
-                self._backoff_until - time.monotonic(),
+                self._backoff_until - now,
             )
             return []
 
         try:
-            # Check persisted consent before contacting Groq.
             if not await memory_service.has_memory_consent(user_id):
                 return []
 
-            user_messages = []
-
-            for item in conversation_history:
-                if not isinstance(item, dict):
-                    continue
-
-                role = item.get("role")
-                content = item.get("content")
-
-                if (
-                    role == "user"
-                    and isinstance(content, str)
-                    and content.strip()
-                ):
-                    user_messages.append(content.strip())
+            user_messages = [
+                item["content"].strip()
+                for item in conversation_history
+                if isinstance(item, dict)
+                and item.get("role") == "user"
+                and isinstance(item.get("content"), str)
+                and item["content"].strip()
+            ]
 
             if not user_messages:
                 return []
@@ -237,9 +227,7 @@ class MemoryExtractionService:
             )
 
             if not isinstance(raw, str) or not raw.strip():
-                logger.warning(
-                    "Groq returned no memory extraction content."
-                )
+                logger.warning("Groq returned no memory extraction content.")
                 return []
 
             try:
@@ -260,6 +248,7 @@ class MemoryExtractionService:
 
             saved_memories = []
             seen = set()
+            consent_verified = False
 
             for candidate in candidates[:MAX_MEMORIES_PER_TURN]:
                 if not isinstance(candidate, dict):
@@ -274,23 +263,15 @@ class MemoryExtractionService:
                     continue
 
                 content = content.strip()
-
                 if not content or len(content) > 1000:
                     continue
 
-                if (
-                    not isinstance(category, str)
-                    or category not in ALLOWED_CATEGORIES
-                ):
+                if not isinstance(category, str) or category not in ALLOWED_CATEGORIES:
                     continue
 
                 normalized = memory_service.normalize_memory_content(content)
-                if not normalized:
+                if not normalized or normalized in seen:
                     continue
-
-                if normalized in seen:
-                    continue
-
                 seen.add(normalized)
 
                 if await memory_service.has_existing_memory(
@@ -303,49 +284,38 @@ class MemoryExtractionService:
                 if (
                     not isinstance(confidence, (int, float))
                     or isinstance(confidence, bool)
+                    or not 0 <= float(confidence) <= 1
                 ):
-                    confidence = None
+                    confidence_val = None
                 else:
-                    confidence = float(confidence)
-
-                    if not 0 <= confidence <= 1:
-                        confidence = None
-
-                if isinstance(evidence, str):
-                    evidence = evidence.strip()[:MAX_EVIDENCE_LENGTH]
-                else:
-                    evidence = None
+                    confidence_val = float(confidence)
 
                 evidence_data = {
                     "source": "conversation",
                     "capture_method": "automatic_extraction",
                 }
+                if isinstance(evidence, str) and evidence.strip():
+                    evidence_data["quote"] = evidence.strip()[:MAX_EVIDENCE_LENGTH]
 
-                if evidence:
-                    evidence_data["quote"] = evidence
-
-                # Recheck consent immediately before persisting.
-                if not await memory_service.has_memory_consent(user_id):
-                    logger.info(
-                        "Memory consent revoked during extraction."
-                    )
-                    break
+                if not consent_verified:
+                    if not await memory_service.has_memory_consent(user_id):
+                        logger.info("Memory consent revoked during extraction.")
+                        break
+                    consent_verified = True
 
                 memory = await memory_service.save_extracted_memory(
                     user_id=user_id,
                     content=content,
                     category=category,
                     evidence=evidence_data,
-                    confidence=confidence,
+                    confidence=confidence_val,
                 )
-
                 saved_memories.append(memory)
 
             logger.info(
                 "Mizu memory extraction completed. Saved=%s",
                 len(saved_memories),
             )
-
             return saved_memories
 
         except Exception:

@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import contextlib
 import io
 import logging
 import os
@@ -8,6 +9,7 @@ import shutil
 import subprocess
 import time
 import unicodedata
+import wave
 from pathlib import Path
 from typing import Literal
 
@@ -147,31 +149,36 @@ _ROMAN_TO_DEVANAGARI = {
 }
 
 # English loanwords/cognates rewritten to Devanagari in pure Hindi mode so TTS
-# uses native Indic phonetics instead of English-accented readings.
+# uses native Indic phonetics without English-accented readings.
 _HINDI_COGNATE_TO_DEVANAGARI = {
     "app": "ऐप",
     "audio": "ऑडियो",
     "call": "कॉल",
     "chat": "चैट",
     "click": "क्लिक",
+    "dashboard": "डैशबोर्ड",
     "email": "ईमेल",
+    "expert": "एक्सपर्ट",
     "feature": "सुविधा",
     "features": "सुविधाएँ",
     "file": "फ़ाइल",
     "help": "मदद",
     "internet": "इंटरनेट",
     "link": "लिंक",
+    "listener": "लिसनर",
     "message": "संदेश",
     "minute": "मिनट",
     "minutes": "मिनट",
     "note": "नोट",
     "notes": "नोट्स",
     "password": "पासवर्ड",
+    "peer": "पियर",
     "problem": "समस्या",
     "report": "विवरण",
     "screen": "स्क्रीन",
     "second": "सेकंड",
     "seconds": "सेकंड",
+    "session": "सेशन",
     "share": "साझा",
     "support": "सहायता",
     "system": "प्रणाली",
@@ -227,16 +234,16 @@ def _get_cartesia_client() -> httpx.AsyncClient:
 
 async def close_cartesia_client() -> None:
     global _cartesia_client, _sarvam_tts_client
-    try:
-        if _cartesia_client is not None and not _cartesia_client.is_closed:
-            await _cartesia_client.aclose()
-    finally:
-        _cartesia_client = None
-        try:
-            if _sarvam_tts_client is not None and not _sarvam_tts_client.is_closed:
-                await _sarvam_tts_client.aclose()
-        finally:
-            _sarvam_tts_client = None
+    cartesia = _cartesia_client
+    sarvam = _sarvam_tts_client
+    _cartesia_client = None
+    _sarvam_tts_client = None
+    if cartesia is not None and not cartesia.is_closed:
+        with contextlib.suppress(Exception):
+            await cartesia.aclose()
+    if sarvam is not None and not sarvam.is_closed:
+        with contextlib.suppress(Exception):
+            await sarvam.aclose()
 
 
 def _get_sarvam_tts_client() -> httpx.AsyncClient:
@@ -484,7 +491,7 @@ def _normalize_for_language_tts(text: str, selected_language: str) -> str:
     normalized = "".join(converted)
     if selected_language == "hi":
         normalized = re.sub(
-            r"(?<=[\u0900-\u097F])\.(?=\s|\$)",
+            r"(?<=[\u0900-\u097F])\.(?=\s|$)",
             "\u0964",
             normalized,
         )
@@ -550,8 +557,14 @@ def prepare_speech_text(text: str, language: str | None = None) -> str:
 def validate_wav(audio_data: bytes) -> bytes:
     if not audio_data or len(audio_data) < 44:
         raise RuntimeError("Generated audio is empty or incomplete.")
-    if audio_data[:4] != b"RIFF" or audio_data != b"WAVE":
+    if audio_data[:4] != b"RIFF" or audio_data[8:12] != b"WAVE":
         raise RuntimeError("Generated audio has an invalid WAV header.")
+    try:
+        with wave.open(io.BytesIO(audio_data), "rb") as wav_file:
+            if wav_file.getnchannels() <= 0 or wav_file.getframerate() <= 0:
+                raise RuntimeError("Generated audio has an invalid WAV header.")
+    except (wave.Error, EOFError) as exc:
+        raise RuntimeError("Generated audio has an invalid WAV header.") from exc
     return audio_data
 
 
@@ -848,10 +861,7 @@ async def generate_edge_speech(
         else detect_language(text)
     )
     prepared_text = text if prepared else prepare_speech_text(text, language=selected_language)
-    if selected_language == "en":
-        expected_locale = "en-"
-    else:
-        expected_locale = "hi-"
+    expected_locale = "en-" if selected_language == "en" else "hi-"
 
     selected_voice = _resolve_edge_voice(selected_language, voice)
     if not selected_voice.startswith(expected_locale):

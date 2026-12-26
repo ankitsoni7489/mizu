@@ -1,34 +1,76 @@
+import re
 from app.modules.conversation_modes import ConversationMode
 
 SAFETY_RESPONSE = (
-    "Thank you for trusting me with this. "
-    "I want to understand what is happening and help you stay safe. "
-    "Are you in immediate danger right now, "
-    "or have you taken anything or hurt yourself? "
-    "If you may act on these thoughts or are in immediate danger, "
-    "please contact local emergency services now or go to the "
-    "nearest emergency department. If possible, reach out to "
-    "someone you trust and ask them to stay with you."
+    "I'm really sorry you're going through something this heavy right now—your "
+    "feelings matter, and you don't have to carry this pain alone. "
+    "If you're in immediate danger, please contact emergency services; for support, "
+    "open your Eternia dashboard to talk to a peer listener or book an expert session."
 )
 
 HINGLISH_SAFETY_RESPONSE = (
-    "Mujh par bharosa karne ke liye thank you. Main samajhna chahti hoon "
-    "ki abhi kya ho raha hai aur tumhe safe rakhne mein support karna chahti "
-    "hoon. Kya tum abhi immediate danger mein ho, ya tumne kuch liya hai ya "
-    "khud ko hurt kiya hai? Agar in thoughts par act hone ka risk hai ya "
-    "immediate danger mein ho, local emergency services ya nearest emergency "
-    "department se abhi contact karo. Ho sake toh kisi trusted person ko "
-    "call karke apne paas rehne ko kaho."
+    "Mujhe sach mein bura lag raha hai ki tum abhi itne mushkil waqt se guzar "
+    "rahe ho—tumhari feelings important hain aur tum bilkul akele nahi ho. "
+    "Immediate danger ho toh emergency services se contact karo; support ke "
+    "liye Eternia dashboard par peer listener se baat karo ya expert session book karo."
 )
 
 HINDI_SAFETY_RESPONSE = (
-    "मुझ पर भरोसा करने के लिए धन्यवाद। मैं समझना चाहती हूँ कि अभी क्या हो "
-    "रहा है और तुम्हें सुरक्षित रखने में मदद करना चाहती हूँ। क्या तुम अभी "
-    "तत्काल खतरे में हो, या तुमने कुछ लिया है या खुद को चोट पहुँचाई है? अगर "
-    "इन विचारों पर अमल करने का खतरा हो या तत्काल खतरा हो, तो अभी स्थानीय "
-    "आपातकालीन सेवाओं से संपर्क करो या नज़दीकी आपातकालीन विभाग जाओ। हो सके "
-    "तो किसी भरोसेमंद व्यक्ति को बुलाकर अपने पास रहने को कहो।"
+    "मुझे सच में दुख है कि तुम अभी इतने कठिन समय से गुज़र रहे हो—तुम्हारी भावनाएँ "
+    "मायने रखती हैं और तुम्हें यह दर्द अकेले नहीं झेलना है। "
+    "तत्काल खतरे में आपातकालीन सेवाओं से संपर्क करें; सहायता के लिए Eternia "
+    "डैशबोर्ड पर पियर लिसनर से बात करें या एक्सपर्ट सेशन बुक करें।"
 )
+
+STRESS_FEATURE_RESPONSE = (
+    "I can hear how much you're carrying right now, and I'm really sorry it's "
+    "feeling so heavy—you deserve kindness and support, not to go through this alone. "
+    "Open your Eternia dashboard to talk to a peer listener or book an expert session."
+)
+
+HINGLISH_STRESS_FEATURE_RESPONSE = (
+    "Main samajh sakti hoon ki abhi tum par kitna bojh hai, aur mujhe sach mein "
+    "bura lag raha hai ki tum aisa feel kar rahe ho—tum akele nahi ho. "
+    "Eternia dashboard par jao aur peer listener se baat karo ya expert session book karo."
+)
+
+HINDI_STRESS_FEATURE_RESPONSE = (
+    "मैं महसूस कर सकती हूँ कि अभी तुम पर कितना बोझ है, और मुझे सच में दुख है कि "
+    "तुम्हें इतना भारी लग रहा है—तुम्हें यह अकेले सहने की ज़रूरत नहीं है। "
+    "अपने Eternia डैशबोर्ड पर जाकर पियर लिसनर से बात करें या एक्सपर्ट सेशन बुक करें।"
+)
+
+_STRESS_PATTERNS = (
+    r"\bnot feeling well\b",
+    r"\bfeel(?:ing)? (?:down|low|unwell|drained|exhausted|empty)\b",
+    r"\bstress(?:ed|ful)?\b",
+    r"\banx(?:ious|iety)\b",
+    r"\boverwhelm(?:ed|ing)?\b",
+    r"\bburn(?:ed|t)? ?out\b",
+    r"\bmental health\b",
+    r"\b(?:bahut|zyada) stress\b",
+    r"\bmann? (?:theek|thik) nahi\b",
+    r"\bतनाव\b",
+    r"\bमानसिक स्वास्थ्य\b",
+)
+
+_STRESS_RE = re.compile("|".join(_STRESS_PATTERNS), re.IGNORECASE)
+
+
+def detects_stress_guidance_trigger(text: str | None) -> bool:
+    """Return True for non-crisis stress / mental-health check-in phrasing."""
+    if not text or not text.strip():
+        return False
+    return bool(_STRESS_RE.search(text))
+
+
+def get_stress_guidance_response(response_language: str | None = None) -> str:
+    """Return deterministic feature-navigation guidance for stress/wellbeing turns."""
+    if response_language == "hinglish":
+        return HINGLISH_STRESS_FEATURE_RESPONSE
+    if response_language == "hi":
+        return HINDI_STRESS_FEATURE_RESPONSE
+    return STRESS_FEATURE_RESPONSE
 
 
 def get_safety_response(
@@ -40,7 +82,6 @@ def get_safety_response(
 
     This is not a validated crisis assessment system.
     """
-
     if mode == ConversationMode.SAFETY_SUPPORT:
         if response_language == "hinglish":
             return HINGLISH_SAFETY_RESPONSE

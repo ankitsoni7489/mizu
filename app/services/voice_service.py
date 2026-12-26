@@ -3,6 +3,7 @@ import contextlib
 import hashlib
 import io
 import logging
+import os
 import re
 import shutil
 import subprocess
@@ -20,12 +21,16 @@ from app.services.acoustic_emotion_service import (
     sanitize_vocal_cue,
 )
 from app.services.groq_service import (
-    generate_reply,
     generate_reply_stream,
 )
+from app.services.intent_guidance import match_intent
 from app.services.memory_extraction_service import memory_extraction_service
 from app.services.memory_service import memory_service
-from app.services.safety_service import get_safety_response
+from app.services.safety_service import (
+    detects_stress_guidance_trigger,
+    get_safety_response,
+    get_stress_guidance_response,
+)
 from app.services.speech_to_text import (
     collapse_repeated_words,
     transcribe_audio,
@@ -73,6 +78,11 @@ PRE_LLM_LOOKUP_TIMEOUT_SECONDS = 1.0
 _MIN_CLAUSE_WORDS = 3
 _MIN_CLAUSE_CHARS = 8
 _EARLY_FLUSH_WORDS = 6
+_EARLY_FLUSH_WORDS_BY_LANG = {
+    "en": _EARLY_FLUSH_WORDS,
+    "hinglish": 8,
+    "hi": 10,
+}
 
 
 async def _measure_voice_stage(
@@ -362,6 +372,18 @@ def schedule_memory_extraction(
     task.add_done_callback(_on_task_done)
 
 
+async def drain_memory_extraction_tasks(timeout: float = 5.0) -> None:
+    if not _memory_extraction_tasks:
+        return
+    pending = list(_memory_extraction_tasks)
+    _, still_pending = await asyncio.wait(pending, timeout=timeout)
+    for task in still_pending:
+        task.cancel()
+    if still_pending:
+        with contextlib.suppress(Exception):
+            await asyncio.gather(*still_pending, return_exceptions=True)
+
+
 MAX_TTS_CHUNK_LENGTH = 220
 MAX_RESPONSE_TEXT_LENGTH = 5000
 MAX_TTS_CHUNKS = 25
@@ -396,7 +418,7 @@ def _is_retryable_tts_error(exc: Exception) -> bool:
     }
     current: BaseException | None = exc
     while current is not None:
-        if isinstance(current, (ConnectionError, TimeoutError, asyncio.TimeoutError, OSError)):
+        if isinstance(current, (ConnectionError, TimeoutError, OSError)):
             return True
         if type(current).__name__ in retryable_names:
             return True
@@ -478,22 +500,16 @@ async def generate_speech_with_retry(
     raise RuntimeError("TTS retry loop exited unexpectedly.")
 
 
-FFMPEG_FALLBACK = (
-    r"C:\Users\sahil\AppData\Local\Microsoft\WinGet\Packages"
-    r"\Gyan.FFmpeg.Shared_Microsoft.Winget.Source_8wekyb3d8bbwe"
-    r"\ffmpeg-9.0.2-full_build-shared\bin\ffmpeg.exe"
-)
-
-
 def get_ffmpeg_path() -> str:
-    """Find FFmpeg using PATH or the known Windows installation."""
+    """Find FFmpeg using PATH or the FFMPEG_PATH environment override."""
     path = shutil.which("ffmpeg")
     if path:
         return path
-    if Path(FFMPEG_FALLBACK).is_file():
-        return FFMPEG_FALLBACK
+    configured = os.environ.get("FFMPEG_PATH", "").strip()
+    if configured and Path(configured).is_file():
+        return configured
     raise RuntimeError(
-        "FFmpeg executable not found. Install FFmpeg or configure its path."
+        "FFmpeg executable not found. Install FFmpeg or set FFMPEG_PATH."
     )
 
 
@@ -753,11 +769,12 @@ async def process_voice_turn(
     if not reply.strip():
         raise RuntimeError("Mizu generated an empty response.")
 
-    combined_audio = (
-        combine_wav_audio(audio_chunks)
-        if len(audio_chunks) > 1
-        else (audio_chunks[0] if audio_chunks else b"")
-    )
+    if len(audio_chunks) > 1:
+        combined_audio = await asyncio.to_thread(combine_wav_audio, audio_chunks)
+    elif audio_chunks:
+        combined_audio = audio_chunks[0]
+    else:
+        combined_audio = b""
     return {
         "transcript": transcript,
         "reply": reply,
@@ -810,12 +827,19 @@ def _collapse_adjacent_duplicate_words(text: str) -> str:
     return "".join(result)
 
 
-def _trim_segment_overlap(previous: str, current: str) -> str:
+def _trim_segment_overlap(
+    previous: str,
+    current: str,
+    *,
+    min_overlap_words: int = 1,
+) -> str:
     token_pattern = r"[\w\u0900-\u0963\u0966-\u097F]+"
     previous_words = list(re.finditer(token_pattern, previous.casefold()))
     current_words = list(re.finditer(token_pattern, current))
     overlap_limit = min(len(previous_words), len(current_words))
-    for overlap_size in range(overlap_limit, 0, -1):
+    if overlap_limit < min_overlap_words:
+        return current
+    for overlap_size in range(overlap_limit, min_overlap_words - 1, -1):
         previous_tail = [
             match.group()
             for match in previous_words[-overlap_size:]
@@ -848,11 +872,16 @@ def _has_prefix_suffix_echo(previous: str, current: str) -> bool:
 
 def _extract_ready_speech(
     buffer: str,
+    language: str | None = None,
 ) -> tuple[str | None, str]:
     """
     Extract complete sentences or natural clauses early enough to start TTS
     quickly while avoiding choppy micro-chunks.
     """
+    lang = (language or "").strip().lower()
+    early_flush_words = _EARLY_FLUSH_WORDS_BY_LANG.get(lang, _EARLY_FLUSH_WORDS)
+    min_clause_words = 5 if lang == "hi" else _MIN_CLAUSE_WORDS
+
     for match in re.finditer(r"(?<=[.!?\u0964])\s+", buffer):
         ready_text = buffer[:match.start()].strip()
         if len(ready_text.split()) >= 2 and len(ready_text) >= 6:
@@ -862,17 +891,17 @@ def _extract_ready_speech(
     for match in re.finditer(r"(?<=[,;:])\s+", buffer):
         ready_text = buffer[:match.start() + 1].strip()
         if (
-            len(ready_text.split()) >= _MIN_CLAUSE_WORDS
+            len(ready_text.split()) >= min_clause_words
             and len(ready_text) >= _MIN_CLAUSE_CHARS
         ):
             remaining = buffer[match.end():]
             return ready_text, remaining
 
     words = buffer.split()
-    if len(words) >= _EARLY_FLUSH_WORDS:
-        ready_text = " ".join(words[:_EARLY_FLUSH_WORDS])
+    if len(words) >= early_flush_words:
+        ready_text = " ".join(words[:early_flush_words])
         match = re.search(
-            r"^(?:\s*\S+){" + str(_EARLY_FLUSH_WORDS) + r"}\s+",
+            r"^(?:\s*\S+){" + str(early_flush_words) + r"}\s+",
             buffer,
         )
         if match:
@@ -1010,6 +1039,7 @@ async def stream_voice_turn(
         speech_buffer = ""
         sequence = 0
         attempted_chunks = 0
+        chunk_counter_lock = asyncio.Lock()
         total_audio_bytes = 0
         failed_tts_chunks = 0
         first_text_logged = False
@@ -1036,16 +1066,18 @@ async def stream_voice_turn(
                 return
             chunks = split_text_for_speech(cleaned_text)
             for chunk in chunks:
-                attempted_chunks += 1
-                if attempted_chunks > MAX_TTS_CHUNKS:
-                    raise ValueError(
-                        "Response exceeds the maximum TTS chunk count."
-                    )
+                async with chunk_counter_lock:
+                    attempted_chunks += 1
+                    if attempted_chunks > MAX_TTS_CHUNKS:
+                        raise ValueError(
+                            "Response exceeds the maximum TTS chunk count."
+                        )
+                    chunk_number = attempted_chunks
                 chunk_started = time.perf_counter()
                 try:
                     audio = await generate_speech_with_retry(
                         chunk,
-                        segment_number=attempted_chunks,
+                        segment_number=chunk_number,
                         language=response_language,
                         output_format=audio_output_format,
                     )
@@ -1056,7 +1088,7 @@ async def stream_voice_turn(
                         "Mizu TTS segment failed after retry policy; "
                         "preserving text response. segment=%d characters=%d "
                         "text_sha256=%s",
-                        attempted_chunks,
+                        chunk_number,
                         log_fields["characters"],
                         log_fields["sha256"],
                     )
@@ -1113,6 +1145,30 @@ async def stream_voice_turn(
             }
             return
 
+        if detects_stress_guidance_trigger(transcript):
+            stress_reply = collapse_repeated_words(
+                get_stress_guidance_response(response_language)
+            )
+            async for event in synthesize_and_emit(stress_reply):
+                yield event
+            yield {
+                "type": "complete",
+                "reply": stress_reply,
+                "mode": selected_mode.value,
+                "audio_format": audio_output_format,
+                "audio_available": sequence > 0,
+                "audio_failures": failed_tts_chunks,
+            }
+            return
+
+        intent_match = match_intent(transcript)
+        effective_page_context: dict[str, object] = dict(page_context or {})
+        if intent_match is not None and not intent_match.is_high_risk:
+            effective_page_context["intent_guidance"] = {
+                "tag": intent_match.tag,
+                "examples": list(intent_match.examples),
+            }
+
         worker_count = 2
         speech_queue: asyncio.Queue[
             tuple[int, str, float] | None
@@ -1127,13 +1183,14 @@ async def stream_voice_turn(
 
         seen_segments: set[str] = set()
         recent_segments: list[str] = []
-        last_queued_segment = ""
         last_tail_word: str | None = None
 
         def _dedupe_against_prior_segment(
             text: str,
             previous_tail_word: str | None,
         ) -> str:
+            if response_language == "hi" and len(text.split()) > 1:
+                return text
             if not previous_tail_word:
                 return text
             first_word = re.search(
@@ -1151,10 +1208,15 @@ async def stream_voice_turn(
             )
 
         async def queue_speech_segment(text: str) -> None:
-            nonlocal segment_count, last_queued_segment, last_tail_word
+            nonlocal segment_count, last_tail_word
             text = _collapse_adjacent_duplicate_words(text)
+            overlap_min = 2 if response_language == "hi" else 1
             for prior in recent_segments[-2:]:
-                text = _trim_segment_overlap(prior, text)
+                text = _trim_segment_overlap(
+                    prior,
+                    text,
+                    min_overlap_words=overlap_min,
+                )
             text = _dedupe_against_prior_segment(text, last_tail_word)
             text = _collapse_adjacent_duplicate_words(text).strip()
             norm = _normalize_speech_segment(text)
@@ -1173,7 +1235,6 @@ async def stream_voice_turn(
             await speech_queue.put(
                 (segment_count, text, time.perf_counter())
             )
-            last_queued_segment = text
             words = re.findall(
                 r"[\w\u0900-\u0963\u0966-\u097F]+",
                 text,
@@ -1208,12 +1269,13 @@ async def stream_voice_turn(
                 segment_error = None
                 try:
                     for chunk in split_text_for_speech(segment_text):
-                        attempted_chunks += 1
-                        if attempted_chunks > MAX_TTS_CHUNKS:
-                            raise ValueError(
-                                "Response exceeds the maximum TTS chunk count."
-                            )
-                        chunk_number = attempted_chunks
+                        async with chunk_counter_lock:
+                            attempted_chunks += 1
+                            if attempted_chunks > MAX_TTS_CHUNKS:
+                                raise ValueError(
+                                    "Response exceeds the maximum TTS chunk count."
+                                )
+                            chunk_number = attempted_chunks
                         chunk_started = time.perf_counter()
                         try:
                             audio = await generate_speech_with_retry(
@@ -1259,17 +1321,10 @@ async def stream_voice_turn(
                     mode=selected_mode,
                     memory_context=memory_context,
                     identity_context=identity_context,
-                    page_context=page_context,
+                    page_context=effective_page_context or None,
                     vocal_delivery_cues=vocal_delivery_cues,
                     response_language=response_language,
                 ):
-                    if not token:
-                        continue
-                    if response_parts:
-                        token = _trim_segment_overlap(
-                            "".join(response_parts[-4:]),
-                            token,
-                        )
                     if not token:
                         continue
                     if not first_text_logged:
@@ -1291,7 +1346,8 @@ async def stream_voice_turn(
                     speech_buffer += token
                     while True:
                         ready_text, speech_buffer = _extract_ready_speech(
-                            speech_buffer
+                            speech_buffer,
+                            language=response_language,
                         )
                         if ready_text is None:
                             break

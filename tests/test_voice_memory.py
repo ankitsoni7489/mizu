@@ -37,7 +37,7 @@ def mock_voice_pipeline(monkeypatch):
         voice_service, "transcribe_audio", fake_transcribe_audio
     )
     monkeypatch.setattr(
-        voice_service, "generate_reply", fake_generate_reply
+        "app.services.groq_service.generate_reply", fake_generate_reply
     )
     monkeypatch.setattr(
         voice_service, "generate_reply_stream",

@@ -60,12 +60,28 @@ def _fire_and_forget(coro, *, name: str) -> None:
     task.add_done_callback(_done)
 
 
+async def drain_background_tasks(timeout: float = 5.0) -> None:
+    if not _background_tasks:
+        return
+    pending = list(_background_tasks)
+    _, still_pending = await asyncio.wait(pending, timeout=timeout)
+    for task in still_pending:
+        task.cancel()
+    if still_pending:
+        with contextlib.suppress(Exception):
+            await asyncio.gather(*still_pending, return_exceptions=True)
+
+
 def normalize_audio_content_type(content_type: str | None) -> str:
     """Remove optional codec parameters from the uploaded MIME type."""
     if not content_type:
         return ""
-
     return normalize_audio_type(content_type)
+
+
+def _safe_header_quote(value: str) -> str:
+    cleaned = value.replace("\r", " ").replace("\n", " ")
+    return quote(cleaned, safe="")
 
 
 async def ensure_daily_voice_available(user_id: str) -> int:
@@ -78,6 +94,29 @@ async def ensure_daily_voice_available(user_id: str) -> int:
             detail=DAILY_VOICE_LIMIT_DETAIL,
         )
     return remaining_seconds
+
+
+def _extract_history(history_result: object) -> list[dict[str, str]]:
+    if (
+        not isinstance(history_result, tuple)
+        or len(history_result) != 2
+        or history_result[0] is None
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Conversation not found.",
+        )
+    messages, _ = history_result
+    return [
+        {
+            "role": message["role"],
+            "content": collapse_repeated_words(str(message["content"])),
+        }
+        for message in messages
+        if isinstance(message, dict)
+        and message.get("role") in {"user", "assistant"}
+        and message.get("content")
+    ]
 
 
 @router.post(
@@ -95,9 +134,7 @@ async def send_voice_message(
     current_user: dict = Depends(get_current_user),
 ):
     """Receive voice, process it through Mizu and return spoken audio."""
-
     user_id = current_user.get("_id")
-
     if user_id is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -105,15 +142,20 @@ async def send_voice_message(
         )
 
     user_id = str(user_id)
-    content_type = normalize_audio_type(audio.content_type, audio.filename)
+    filename = audio.filename or "recording.wav"
+    content_type = normalize_audio_type(audio.content_type, filename)
 
     if content_type not in SUPPORTED_AUDIO_TYPES:
+        await audio.close()
         raise HTTPException(
             status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
             detail=f"Unsupported audio format: {audio.content_type}",
         )
 
-    audio_data = await audio.read(MAX_AUDIO_SIZE + 1)
+    try:
+        audio_data = await audio.read(MAX_AUDIO_SIZE + 1)
+    finally:
+        await audio.close()
 
     if not audio_data:
         raise HTTPException(
@@ -136,25 +178,8 @@ async def send_voice_message(
         ),
         ensure_daily_voice_available(user_id),
     )
-
-    if history_result is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Conversation not found.",
-        )
-
-    messages, _ = history_result
-
-    conversation_history = [
-        {
-            "role": message["role"],
-            "content": message["content"],
-        }
-        for message in messages
-        if message.get("role") in {"user", "assistant"}
-    ]
+    conversation_history = _extract_history(history_result)
     session_language_state: dict[str, object] = {}
-
     usage_session_id: str | None = None
 
     try:
@@ -167,22 +192,24 @@ async def send_voice_message(
 
         result = await process_voice_turn(
             audio_data=audio_data,
-            filename=audio.filename or "recording.wav",
+            filename=filename,
             content_type=content_type,
             conversation_history=conversation_history,
             user_id=user_id,
             session_language_state=session_language_state,
         )
-        result["transcript"] = collapse_repeated_words(result["transcript"])
-        result["reply"] = collapse_repeated_words(result["reply"])
+        transcript = collapse_repeated_words(str(result.get("transcript") or ""))
+        reply = collapse_repeated_words(str(result.get("reply") or ""))
+        audio_bytes = result.get("audio")
+        if not isinstance(audio_bytes, (bytes, bytearray)) or not audio_bytes:
+            raise RuntimeError("Voice turn returned empty audio.")
 
-        # Persist conversation turns in the background so audio streams immediately.
         _fire_and_forget(
             conversation_repository.add_message(
                 conversation_id=conversation_id,
                 user_id=user_id,
                 role="user",
-                content=result["transcript"],
+                content=transcript,
             ),
             name="mizu-save-user-msg",
         )
@@ -191,14 +218,9 @@ async def send_voice_message(
                 conversation_id=conversation_id,
                 user_id=user_id,
                 role="assistant",
-                content=result["reply"],
+                content=reply,
             ),
             name="mizu-save-assistant-msg",
-        )
-
-        logger.info(
-            "Voice interaction completed for conversation %s",
-            conversation_id,
         )
 
         session_to_close = usage_session_id
@@ -216,9 +238,9 @@ async def send_voice_message(
 
         headers = {
             "X-Conversation-Id": conversation_id,
-            "X-Transcript": quote(result["transcript"]),
-            "X-Mizu-Reply": quote(result["reply"]),
-            "X-Mizu-Mode": result["mode"],
+            "X-Transcript": _safe_header_quote(transcript),
+            "X-Mizu-Reply": _safe_header_quote(reply),
+            "X-Mizu-Mode": str(result.get("mode") or "voice"),
             "X-Remaining-Seconds": str(remaining_seconds),
             "Content-Disposition": 'inline; filename="mizu_response.wav"',
             "Cache-Control": "no-store",
@@ -229,22 +251,19 @@ async def send_voice_message(
         }
 
         return StreamingResponse(
-            io.BytesIO(result["audio"]),
+            io.BytesIO(bytes(audio_bytes)),
             media_type="audio/wav",
             headers=headers,
         )
 
     except HTTPException:
         raise
-
     except Exception:
         logger.exception("Mizu voice processing failed.")
-
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Mizu voice service is temporarily unavailable.",
         )
-
     finally:
         if usage_session_id is not None:
             with contextlib.suppress(Exception):
@@ -252,7 +271,6 @@ async def send_voice_message(
                     user_id=user_id,
                     session_id=usage_session_id,
                 )
-        await audio.close()
 
 
 @router.post(
@@ -265,9 +283,7 @@ async def stream_voice_message(
     current_user: dict = Depends(get_current_user),
 ):
     """Stream NDJSON metadata and independently playable audio segments."""
-
     user_id = current_user.get("_id")
-
     if user_id is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -281,7 +297,6 @@ async def stream_voice_message(
 
     if content_type not in SUPPORTED_AUDIO_TYPES:
         await audio.close()
-
         raise HTTPException(
             status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
             detail=f"Unsupported audio format: {audio.content_type}",
@@ -320,29 +335,11 @@ async def stream_voice_message(
         ),
         ensure_daily_voice_available(user_id),
     )
-
-    if history_result is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Conversation not found.",
-        )
-
-    messages, _ = history_result
-
-    history = [
-        {
-            "role": item["role"],
-            "content": item["content"],
-        }
-        for item in messages
-        if item.get("role") in {"user", "assistant"}
-        and item.get("content")
-    ]
+    history = _extract_history(history_result)
     session_language_state: dict[str, object] = {}
 
     async def event_stream():
         usage_session_id: str | None = None
-        last_remaining = remaining_seconds
 
         try:
             usage_session_id = (
@@ -364,61 +361,61 @@ async def stream_voice_message(
                 event_type = event.get("type")
 
                 if event_type == "metadata":
-                    event = {
-                        **event,
-                        "transcript": collapse_repeated_words(
-                            str(event.get("transcript") or "")
-                        ),
-                    }
+                    transcript = collapse_repeated_words(
+                        str(event.get("transcript") or "")
+                    )
+                    event = {**event, "transcript": transcript}
                     _fire_and_forget(
                         conversation_repository.add_message(
                             conversation_id=conversation_id,
                             user_id=user_id,
                             role="user",
-                            content=event["transcript"],
+                            content=transcript,
                         ),
                         name="mizu-save-user-transcript",
                     )
 
                 elif event_type == "complete":
-                    event = {
-                        **event,
-                        "reply": collapse_repeated_words(
-                            str(event.get("reply") or "")
-                        ),
-                    }
+                    reply = collapse_repeated_words(
+                        str(event.get("reply") or "")
+                    )
                     _fire_and_forget(
                         conversation_repository.add_message(
                             conversation_id=conversation_id,
                             user_id=user_id,
                             role="assistant",
-                            content=event["reply"],
+                            content=reply,
                         ),
                         name="mizu-save-assistant-reply",
                     )
                     session_to_close = usage_session_id
                     usage_session_id = None
                     if session_to_close is not None:
-                        await conversation_repository.end_daily_voice_session(
-                            user_id=user_id,
-                            session_id=session_to_close,
+                        with contextlib.suppress(Exception):
+                            await conversation_repository.end_daily_voice_session(
+                                user_id=user_id,
+                                session_id=session_to_close,
+                            )
+                    last_remaining = remaining_seconds
+                    with contextlib.suppress(Exception):
+                        _, last_remaining = (
+                            await conversation_repository.get_daily_usage_status(
+                                user_id
+                            )
                         )
-                    _, last_remaining = (
-                        await conversation_repository.get_daily_usage_status(
-                            user_id
-                        )
-                    )
                     event = {
                         **event,
+                        "reply": reply,
                         "remaining_seconds": last_remaining,
                     }
 
                 elif event_type == "audio":
+                    raw_audio = event.get("audio")
+                    if not isinstance(raw_audio, (bytes, bytearray)) or not raw_audio:
+                        continue
                     event = {
                         **event,
-                        "audio": base64.b64encode(
-                            event["audio"]
-                        ).decode("ascii"),
+                        "audio": base64.b64encode(bytes(raw_audio)).decode("ascii"),
                     }
 
                 yield (
@@ -444,25 +441,13 @@ async def stream_voice_message(
             ).encode("utf-8")
 
         except Exception:
-            logger.exception(
-                "Mizu progressive voice processing failed."
-            )
-
+            logger.exception("Mizu progressive voice processing failed.")
             error_event = {
                 "type": "error",
                 "status_code": status.HTTP_503_SERVICE_UNAVAILABLE,
-                "message": (
-                    "Mizu could not complete the voice response."
-                ),
+                "message": "Mizu could not complete the voice response.",
             }
-
-            yield (
-                json.dumps(
-                    error_event,
-                    separators=(",", ":"),
-                )
-                + "\n"
-            ).encode("utf-8")
+            yield (json.dumps(error_event, separators=(",", ":")) + "\n").encode("utf-8")
 
         finally:
             if usage_session_id is not None:

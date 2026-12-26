@@ -10,6 +10,7 @@ class MemoryService:
     """Consent-aware persistent memory operations for Mizu."""
 
     MAX_MEMORY_LENGTH = 1000
+    MAX_DUPLICATE_SCAN_PAGES = 10
 
     ALLOWED_CATEGORIES = {
         "personal",
@@ -46,21 +47,14 @@ class MemoryService:
 
     def _validate_content(self, content: str) -> str:
         content = content.strip()
-
         if not content:
             raise ValueError("Memory content cannot be empty.")
-
         if len(content) > self.MAX_MEMORY_LENGTH:
             raise ValueError("Memory exceeds the maximum length.")
-
         return content
 
     def _normalize_category(self, category: str) -> str:
-        return (
-            category
-            if category in self.ALLOWED_CATEGORIES
-            else "general"
-        )
+        return category if category in self.ALLOWED_CATEGORIES else "general"
 
     async def save_memory(
         self,
@@ -190,24 +184,23 @@ class MemoryService:
         if not normalized:
             return False
 
-        # Paginate so older memories are not missed when a user has many.
         page_size = 100
         skip = 0
+        pages_scanned = 0
 
-        while True:
+        while pages_scanned < self.MAX_DUPLICATE_SCAN_PAGES:
             memories, total = await self.repository.list_memories(
                 user_id=user_id,
                 skip=skip,
                 limit=page_size,
             )
+            pages_scanned += 1
 
             for memory in memories:
                 approval_state = (
                     memory.get("consent_status")
                     or memory.get("approval_status")
                 )
-
-                # Rejected proposals may be reconsidered later.
                 if approval_state in {"rejected", "revoked"}:
                     continue
 
@@ -233,14 +226,9 @@ class MemoryService:
     ):
         """Approve or reject a proposed memory."""
         decision = decision.strip().lower()
-
         if decision not in {"approved", "rejected"}:
-            raise ValueError(
-                "Decision must be 'approved' or 'rejected'."
-            )
+            raise ValueError("Decision must be 'approved' or 'rejected'.")
 
-        # A user may reject a proposal after revoking consent,
-        # but cannot approve new persistent memories without consent.
         if decision == "approved":
             if not await self.has_memory_consent(user_id):
                 raise PermissionError("Memory consent is required.")
@@ -261,17 +249,12 @@ class MemoryService:
     ) -> str:
         """Build the prompt context from approved memories."""
         memories = await self.get_memories(user_id, limit)
-
         if not memories:
             return ""
 
-        lines = [
-            "Relevant information explicitly saved by the user:"
-        ]
-
+        lines = ["Relevant information explicitly saved by the user:"]
         for memory in memories:
             content = str(memory.get("content", "")).strip()
-
             if content:
                 lines.append(f"- {content}")
 

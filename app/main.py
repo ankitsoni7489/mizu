@@ -1,4 +1,5 @@
-
+import asyncio
+import contextlib
 import json
 import logging
 import time
@@ -8,6 +9,8 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.v1.router import api_router
+from app.api.v1.voice import drain_background_tasks as drain_voice_http_tasks
+from app.api.v1.voice_live import drain_live_background_tasks
 from app.core.config import settings
 from app.db.factory import get_database_adapter
 from app.middleware.rate_limit import RateLimitMiddleware
@@ -16,6 +19,7 @@ from app.services.groq_service import close_groq_client as close_chat_groq_clien
 from app.services.groq_service import close_memory_extraction_client
 from app.services.speech_to_text import close_groq_client as close_stt_groq_client
 from app.services.text_to_speech import close_cartesia_client
+from app.services.voice_service import drain_memory_extraction_tasks
 
 # Allow multipart boundaries and metadata in addition to the audio file.
 MULTIPART_OVERHEAD_BYTES = 1024 * 1024
@@ -137,7 +141,7 @@ class VoiceUploadSizeLimitMiddleware:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Manage database and speech-to-text client lifecycles."""
+    """Manage database, background voice tasks, and client lifecycles."""
 
     database = get_database_adapter()
     app.state.database = database
@@ -147,24 +151,36 @@ async def lifespan(app: FastAPI):
     try:
         await database.initialize()
         warmup_started = time.perf_counter()
-        warmup_audio_decoder()
-        logger.info(
-            "Mizu audio decoder warmup completed: duration_ms=%.2f",
-            (time.perf_counter() - warmup_started) * 1000,
-        )
+        try:
+            await asyncio.to_thread(warmup_audio_decoder)
+            logger.info(
+                "Mizu audio decoder warmup completed: duration_ms=%.2f",
+                (time.perf_counter() - warmup_started) * 1000,
+            )
+        except Exception:
+            logger.warning(
+                "Mizu audio decoder warmup skipped due to error.",
+                exc_info=True,
+            )
         yield
     finally:
+        for drain_coro in (
+            drain_live_background_tasks(timeout=5.0),
+            drain_voice_http_tasks(timeout=5.0),
+            drain_memory_extraction_tasks(timeout=5.0),
+        ):
+            with contextlib.suppress(Exception):
+                await drain_coro
+
         try:
-            try:
-                await close_stt_groq_client()
-            finally:
-                try:
-                    await close_chat_groq_client()
-                finally:
-                    try:
-                        await close_memory_extraction_client()
-                    finally:
-                        await close_cartesia_client()
+            for closer in (
+                close_stt_groq_client,
+                close_chat_groq_client,
+                close_memory_extraction_client,
+                close_cartesia_client,
+            ):
+                with contextlib.suppress(Exception):
+                    await closer()
         finally:
             await database.close()
 

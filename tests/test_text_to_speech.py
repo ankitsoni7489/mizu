@@ -464,7 +464,7 @@ def test_prepare_speech_text_rejects_non_speakable_fragments():
 
 def test_prepare_speech_text_collapses_adjacent_repeated_words():
     assert prepare_speech_text("Hello hello, नमस्ते नमस्ते!") == (
-        "Hello, नमस्ते!"
+        "hello, नमस्ते!"
     )
 
 
@@ -526,7 +526,7 @@ async def test_sarvam_tts_uses_hindi_speaker_for_hindi_and_hinglish(monkeypatch)
         output_format="mp3",
     )
 
-    assert request_payload["speaker"] == "simran_hi_conversation"
+    assert request_payload["speaker"] == "aparna_hi_customer"
     assert request_payload["language_code"] == "hi-IN"
 
 

@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import logging
 import re
 import time
@@ -120,6 +121,35 @@ def _fallback_empty_reply(response_language: str | None) -> str:
     )
 
 
+def _build_language_delivery_rule(response_language: str | None) -> str:
+    """Build strict script and pronunciation rules for spoken replies."""
+    if response_language == "hi":
+        return (
+            "\n\nLANGUAGE & SCRIPT RULE (STRICT):\n"
+            "- Respond ONLY in natural, conversational Hindi written in native Devanagari script (हिंदी).\n"
+            "- Do NOT use Romanized Hindi (Hinglish) or English sentences.\n"
+            "- Transliterate feature names cleanly into Devanagari for natural TTS pronunciation "
+            "(पीयर कनेक्ट, एक्सपर्ट कनेक्ट, ब्लैकबॉक्स, ब्लैकroom/ब्लैकरूम, साउंड थेरेपी, डैशबोर्ड) "
+            "while keeping brand names clear (Eternia / इटरनिया, Mizu / मिज़ू).\n"
+            "- End Hindi sentences with a danda (।), keep tone warm and empathetic, "
+            "and avoid markdown, bullet lists, or emojis."
+        )
+    if response_language == "hinglish":
+        return (
+            "\n\nLANGUAGE & SCRIPT RULE (STRICT):\n"
+            "- Respond in natural, conversational Hinglish using Roman script ONLY (no Devanagari).\n"
+            "- Match the user's casual mixed English-Hindi tone.\n"
+            "- Keep Eternia feature names clear: Peer Connect, Expert Connect, "
+            "BlackBox, Sound Therapy, ECC Wallet."
+        )
+    return (
+        "\n\nLANGUAGE & SCRIPT RULE (STRICT):\n"
+        "- Respond ONLY in clear, warm, natural English (no Devanagari).\n"
+        "- Keep Eternia feature names clear: Peer Connect, Expert Connect, "
+        "BlackBox, Sound Therapy, ECC Wallet."
+    )
+
+
 def _is_quota_rejection(error: Exception) -> bool:
     return getattr(error, "status_code", None) in (403, 429)
 
@@ -139,7 +169,7 @@ async def _with_groq_retry(
             if status_code in (403, 429):
                 response = getattr(error, "response", None)
                 headers = getattr(response, "headers", {})
-                retry_after = headers.get("retry-after")
+                retry_after = headers.get("retry-after") if headers else None
                 logger.warning(
                     "LLM provider rejected operation=%s model=%s "
                     "status_code=%s retry_after=%s; request will not be retried.",
@@ -310,8 +340,8 @@ def build_grounding_directives(
         directives.append(
             "Language lock: reply in natural Devanagari Hindi only. "
             "Do not use English-transliterated words except proper nouns like "
-            "Mizu, Eternia, or Saara. Always use respectful "
-            "आपका/आपकी/आपके and never तेरा/तेरी/तेरे."
+            "Mizu, Eternia, or Saara. End sentences with । and always use "
+            "respectful आपका/आपकी/आपके and never तेरा/तेरी/तेरे."
         )
     elif response_language == "hinglish":
         directives.append(
@@ -501,7 +531,7 @@ def get_memory_extraction_client() -> CompletionClient:
 def prepare_history(
     conversation_history: list[dict[str, str]],
 ) -> list[dict[str, str]]:
-    """Keep only recent, valid conversation messages."""
+    """Keep only recent, valid conversation messages without mutating input."""
 
     valid_messages = []
 
@@ -519,7 +549,7 @@ def prepare_history(
                 "content": collapse_repeated_words(content.strip()),
             })
 
-    recent_messages = valid_messages[-MAX_HISTORY_MESSAGES:]
+    recent_messages = [dict(msg) for msg in valid_messages[-MAX_HISTORY_MESSAGES:]]
     truncation_marker = "[Earlier content omitted] "
     for message in recent_messages[:-1]:
         content = message["content"]
@@ -762,7 +792,9 @@ def prepare_generation_messages(
         select_wellbeing_support_suggestions,
     )
 
-    language_instruction = LANGUAGE_INSTRUCTION
+    language_instruction = LANGUAGE_INSTRUCTION + _build_language_delivery_rule(
+        response_language
+    )
 
     identity_instruction = ""
 
@@ -1149,8 +1181,8 @@ async def generate_reply_stream(
                 "reply or using a localized fallback. status_code=%s "
                 "received_content=%s model=%s",
                 getattr(error, "status_code", None),
-                received_content,
                 _primary_model(),
+                received_content,
             )
             if not received_content:
                 yield _normalize_respectful_address(
@@ -1169,9 +1201,11 @@ async def close_groq_client() -> None:
 
     global _groq_client
 
-    if _groq_client is not None:
-        await _groq_client.close()
-        _groq_client = None
+    client = _groq_client
+    _groq_client = None
+    if client is not None:
+        with contextlib.suppress(Exception):
+            await client.close()
 
 
 async def close_memory_extraction_client() -> None:
@@ -1179,6 +1213,8 @@ async def close_memory_extraction_client() -> None:
 
     global _memory_extraction_client
 
-    if _memory_extraction_client is not None:
-        await _memory_extraction_client.close()
-        _memory_extraction_client = None
+    client = _memory_extraction_client
+    _memory_extraction_client = None
+    if client is not None:
+        with contextlib.suppress(Exception):
+            await client.close()

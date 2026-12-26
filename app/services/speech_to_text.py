@@ -1,4 +1,6 @@
+import asyncio
 import base64
+import contextlib
 import json
 import logging
 import math
@@ -74,9 +76,11 @@ def _get_sarvam_client() -> httpx.AsyncClient:
 async def close_groq_client() -> None:
     """Close the reusable Sarvam STT client during application shutdown."""
     global _sarvam_client
-    if _sarvam_client is not None:
-        await _sarvam_client.aclose()
-        _sarvam_client = None
+    client = _sarvam_client
+    _sarvam_client = None
+    if client is not None and not client.is_closed:
+        with contextlib.suppress(Exception):
+            await client.aclose()
         logger.info("Sarvam STT client closed.")
 
 
@@ -215,9 +219,10 @@ async def transcribe_audio(
     if not audio_data:
         raise ValueError("Audio data cannot be empty.")
 
+    safe_filename = Path(filename or "recording.webm").name or "recording.webm"
     normalized_type = normalize_audio_type(
         content_type,
-        filename,
+        safe_filename,
     )
 
     if normalized_type not in SUPPORTED_AUDIO_TYPES:
@@ -226,7 +231,7 @@ async def transcribe_audio(
             f"{normalized_type or content_type}"
         )
 
-    if not _has_audible_audio(audio_data):
+    if not await asyncio.to_thread(_has_audible_audio, audio_data):
         raise ValueError("No speech could be detected in silent audio.")
 
     try:
@@ -255,7 +260,7 @@ async def transcribe_audio(
             data=data,
             files={
                 "file": (
-                    filename,
+                    safe_filename,
                     audio_data,
                     normalized_type,
                 )
@@ -278,6 +283,8 @@ async def transcribe_audio(
         response.raise_for_status()
 
         response_data = response.json()
+        if not isinstance(response_data, dict):
+            raise RuntimeError("Sarvam STT returned an invalid JSON payload.")
         raw_text = str(
             response_data.get("transcript") or response_data.get("text") or ""
         ).strip()

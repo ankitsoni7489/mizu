@@ -1,4 +1,3 @@
-
 import base64
 import json
 import logging
@@ -11,6 +10,14 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from app.api.v1.voice_live import router
+
+
+@pytest.fixture(autouse=True)
+def force_legacy_for_unit_tests(monkeypatch):
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "voice_live_engine", "legacy_pipeline")
+    monkeypatch.setattr(settings, "gemini_api_key", "")
 
 
 @pytest.fixture
@@ -384,7 +391,6 @@ def test_oversized_audio_rejected(client, mock_session):
                 ws.receive_json()
 
             assert exc.value.code == 1009
-
 
 
 def test_live_websocket_passes_authenticated_user_id_to_voice_processing(
